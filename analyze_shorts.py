@@ -13,6 +13,7 @@ from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 from pydantic import BaseModel, Field
 
 KST = timezone(timedelta(hours=9))
+PRIMARY_MODEL = "gemini-3.8-flash"
 
 
 # --- 1. 출력 JSON 구조 정의 ---
@@ -67,6 +68,14 @@ def list_today_videos(service, folder_id: str):
     return results.get("files", [])
 
 
+def list_existing_filenames(service, folder_id: str) -> set:
+    query = f"'{folder_id}' in parents and trashed = false"
+    results = service.files().list(
+        q=query, fields="files(name)", pageSize=1000
+    ).execute()
+    return {f["name"] for f in results.get("files", [])}
+
+
 def download_file(service, file_id: str, dest_path: str):
     request = service.files().get_media(fileId=file_id)
     with io.FileIO(dest_path, "wb") as fh:
@@ -85,27 +94,67 @@ def upload_text_file(service, folder_id: str, filename: str, content: str, mime_
     os.remove(filename)
 
 
-# --- 3. Gemini 분석 (서버 과부하 시 자동 재시도) ---
-def generate_plan_with_retry(client, uploaded, prompt: str, max_retries: int = 4):
-    for attempt in range(1, max_retries + 1):
-        try:
-            return client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=[uploaded, prompt],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    response_schema=ShortsPlan,
-                ),
-            )
-        except (errors.ServerError, errors.APIError) as e:
-            code = getattr(e, "code", None)
-            is_retryable = isinstance(e, errors.ServerError) or code in (429, 500, 503, 504)
-            if is_retryable and attempt < max_retries:
-                wait_sec = 30 * attempt
-                print(f"서버 일시 과부하({code}). {wait_sec}초 후 재시도합니다 ({attempt}/{max_retries})...")
-                time.sleep(wait_sec)
-            else:
-                raise
+# --- 3. 사용 가능한 대체 모델 자동 탐색 및 폴백 ---
+def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[str]:
+    candidates = [preferred_model]
+    try:
+        discovered = []
+        for m in client.models.list():
+            name = (m.name or "").replace("models/", "")
+            actions = getattr(m, "supported_actions", None) or []
+            if "generateContent" not in actions:
+                continue
+            lower = name.lower()
+            if not lower.startswith("gemini-"):
+                continue
+            if any(
+                skip in lower
+                for skip in (
+                    "embedding", "imagen", "veo", "tts",
+                    "audio", "live", "computer", "robotics", "deep-research"
+                )
+            ):
+                continue
+            if name not in candidates:
+                discovered.append(name)
+
+        flash_models = sorted([x for x in discovered if "flash" in x.lower()], reverse=True)
+        other_models = sorted([x for x in discovered if "flash" not in x.lower()], reverse=True)
+        candidates.extend(flash_models + other_models)
+    except Exception as e:
+        print(f"대체 모델 조회 실패(기본 모델만 사용): {e}")
+
+    return candidates[:5]
+
+
+def generate_plan_with_fallback(client, uploaded, prompt: str, models: List[str]):
+    last_error = None
+    for model_name in models:
+        for attempt in range(1, 3):
+            try:
+                print(f"모델 분석 시도: {model_name} ({attempt}/2)")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[uploaded, prompt],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ShortsPlan,
+                    ),
+                )
+                print(f"분석 성공 모델: {model_name}")
+                return response
+            except (errors.ServerError, errors.APIError) as e:
+                last_error = e
+                code = getattr(e, "code", None)
+                if code in (400, 403, 404, 429):
+                    print(f"{model_name} 사용 불가({code}) → 다음 모델로 전환합니다.")
+                    break
+                if attempt < 2:
+                    print(f"{model_name} 일시 과부하({code}). 20초 후 재시도합니다...")
+                    time.sleep(20)
+                else:
+                    print(f"{model_name} 과부하 지속({code}) → 다음 대체 모델로 전환합니다.")
+    raise last_error
 
 
 # --- 4. 마크다운 리포트 변환 ---
@@ -151,6 +200,10 @@ def main():
         print("오늘(한국 시간 기준) 새로 올라온 영상이 없습니다.")
         return
 
+    existing_files = list_existing_filenames(drive, folder_id)
+    candidate_models = get_candidate_models(client, PRIMARY_MODEL)
+    print(f"사용 예정 모델 순서: {candidate_models}")
+
     prompt = (
         "너는 유튜브 쇼츠 전문 PD다. 업로드된 영상의 화면 변화, 표정, 행동, 오디오와 대사를 "
         "종합적으로 분석해 두 가지 버전(정보/핵심 요약형, 감성/브이로그형)의 쇼츠 편집 기획안을 작성해라. "
@@ -160,6 +213,12 @@ def main():
     today_str = datetime.now(KST).strftime("%Y%m%d")
 
     for v in videos:
+        base_name = os.path.splitext(v["name"])[0]
+        plan_filename = f"{today_str}_{base_name}_plan.json"
+        if plan_filename in existing_files:
+            print(f"이미 분석 완료된 영상이라 건너뜁니다: {v['name']}")
+            continue
+
         print(f"분석 시작: {v['name']}")
         local_path = f"/tmp/{v['name']}"
         uploaded = None
@@ -177,15 +236,14 @@ def main():
                 print(f"Gemini 파일 처리 실패: {v['name']}")
                 continue
 
-            # 분석 및 JSON 생성
-            response = generate_plan_with_retry(client, uploaded, prompt)
+            # 분석 및 JSON 생성 (과부하 시 대체 모델 자동 전환)
+            response = generate_plan_with_fallback(client, uploaded, prompt, candidate_models)
 
             plan = ShortsPlan.model_validate_json(response.text)
-            base_name = os.path.splitext(v["name"])[0]
 
             # 드라이브에 JSON과 Markdown 리포트 저장
             upload_text_file(
-                drive, folder_id, f"{today_str}_{base_name}_plan.json",
+                drive, folder_id, plan_filename,
                 plan.model_dump_json(indent=2), "application/json"
             )
             upload_text_file(
