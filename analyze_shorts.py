@@ -145,7 +145,7 @@ def main():
 
         # 분석 및 JSON 생성
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.8-flash",
             contents=[uploaded, prompt],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
