@@ -1,7 +1,10 @@
 import io
 import json
 import os
+import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import List
 
@@ -9,7 +12,7 @@ from google import genai
 from google.genai import errors, types
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload
 from pydantic import BaseModel, Field
 
 KST = timezone(timedelta(hours=9))
@@ -42,7 +45,7 @@ class ShortsPlan(BaseModel):
     concept_b_vlog: ConceptB = Field(description="컨셉 B: 감성/브이로그형")
 
 
-# --- 2. 구글 드라이브 연결 ---
+# --- 2. 구글 드라이브 읽기(서비스 계정) & 쓰기(Apps Script 웹훅) ---
 def get_drive_service():
     creds_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
     creds = service_account.Credentials.from_service_account_info(
@@ -85,13 +88,42 @@ def download_file(service, file_id: str, dest_path: str):
             _, done = downloader.next_chunk()
 
 
-def upload_text_file(service, folder_id: str, filename: str, content: str, mime_type: str):
-    with open(filename, "w", encoding="utf-8") as f:
-        f.write(content)
-    media = MediaFileUpload(filename, mimetype=mime_type, resumable=True)
-    metadata = {"name": filename, "parents": [folder_id]}
-    service.files().create(body=metadata, media_body=media, fields="id").execute()
-    os.remove(filename)
+def upload_text_file(folder_id: str, filename: str, content: str, mime_type: str):
+    webhook_url = os.environ["APPS_SCRIPT_WEBHOOK_URL"].strip()
+    webhook_token = os.environ["APPS_SCRIPT_WEBHOOK_TOKEN"].strip()
+
+    payload = json.dumps({
+        "token": webhook_token,
+        "folderId": folder_id,
+        "filename": filename,
+        "content": content,
+        "mimeType": mime_type,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        webhook_url,
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw_body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"Apps Script HTTP 오류({e.code}): {err_body[:300]}") from e
+
+    try:
+        result = json.loads(raw_body)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            "Apps Script가 JSON이 아닌 페이지를 반환했습니다. "
+            "웹 앱 배포 시 '액세스 권한'이 '모든 사용자'로 되어 있는지 확인하세요."
+        ) from e
+
+    if result.get("status") != "ok":
+        raise RuntimeError(f"Apps Script 업로드 실패: {result.get('message')}")
 
 
 # --- 3. 사용 가능한 대체 모델 자동 탐색 및 폴백 ---
@@ -191,9 +223,11 @@ def format_markdown(video_name: str, plan: ShortsPlan) -> str:
 
 # --- 5. 메인 실행 ---
 def main():
-    folder_id = os.environ["GDRIVE_FOLDER_ID"]
+    sys.stdout.reconfigure(line_buffering=True)
+
+    folder_id = os.environ["GDRIVE_FOLDER_ID"].strip()
     drive = get_drive_service()
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
 
     videos = list_today_videos(drive, folder_id)
     if not videos:
@@ -238,19 +272,18 @@ def main():
 
             # 분석 및 JSON 생성 (과부하 시 대체 모델 자동 전환)
             response = generate_plan_with_fallback(client, uploaded, prompt, candidate_models)
-
             plan = ShortsPlan.model_validate_json(response.text)
 
-            # 드라이브에 JSON과 Markdown 리포트 저장
+            # Apps Script 웹훅을 통해 본인 드라이브 용량으로 저장
             upload_text_file(
-                drive, folder_id, plan_filename,
+                folder_id, plan_filename,
                 plan.model_dump_json(indent=2), "application/json"
             )
             upload_text_file(
-                drive, folder_id, f"{today_str}_{base_name}_report.md",
+                folder_id, f"{today_str}_{base_name}_report.md",
                 format_markdown(v["name"], plan), "text/markdown"
             )
-            print(f"완료: {v['name']}")
+            print(f"드라이브 저장 완료: {v['name']}")
         finally:
             if uploaded is not None:
                 try:
