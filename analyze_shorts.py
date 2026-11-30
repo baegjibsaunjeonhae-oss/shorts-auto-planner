@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import sys
 import time
 import urllib.error
@@ -9,14 +10,23 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 
 from google import genai
-from google.genai import errors, types
+from google.genai import types
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 from pydantic import BaseModel, Field
 
 KST = timezone(timedelta(hours=9))
-PRIMARY_MODEL = "gemini-3.8-flash"
+PRIMARY_MODEL = "gemini-3.7-flash"
+CALL_TIMEOUT_SEC = 90
+
+
+class ModelCallTimeout(BaseException):
+    pass
+
+
+def _timeout_handler(signum, frame):
+    raise ModelCallTimeout(f"{CALL_TIMEOUT_SEC}초 응답 시간 초과")
 
 
 # --- 1. 출력 JSON 구조 정의 ---
@@ -126,11 +136,12 @@ def upload_text_file(folder_id: str, filename: str, content: str, mime_type: str
         raise RuntimeError(f"Apps Script 업로드 실패: {result.get('message')}")
 
 
-# --- 3. 사용 가능한 대체 모델 자동 탐색 및 폴백 ---
+# --- 3. 안정적인 모델 우선 정렬 및 90초 타임아웃·네트워크 오류 폴백 ---
 def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[str]:
     candidates = [preferred_model]
     try:
-        discovered = []
+        normal_flash = []
+        demoted = []
         for m in client.models.list():
             name = (m.name or "").replace("models/", "")
             actions = getattr(m, "supported_actions", None) or []
@@ -142,17 +153,20 @@ def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[s
             if any(
                 skip in lower
                 for skip in (
-                    "embedding", "imagen", "veo", "tts",
+                    "embedding", "imagen", "veo", "tts", "preview", "exp",
                     "audio", "live", "computer", "robotics", "deep-research"
                 )
             ):
                 continue
-            if name not in candidates:
-                discovered.append(name)
+            if name in candidates:
+                continue
+            if "3.8-flash" in lower:
+                demoted.append(name)
+            elif "flash" in lower:
+                normal_flash.append(name)
 
-        flash_models = sorted([x for x in discovered if "flash" in x.lower()], reverse=True)
-        other_models = sorted([x for x in discovered if "flash" not in x.lower()], reverse=True)
-        candidates.extend(flash_models + other_models)
+        normal_flash.sort(reverse=True)
+        candidates.extend(normal_flash + demoted)
     except Exception as e:
         print(f"대체 모델 조회 실패(기본 모델만 사용): {e}")
 
@@ -161,32 +175,35 @@ def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[s
 
 def generate_plan_with_fallback(client, uploaded, prompt: str, models: List[str]):
     last_error = None
+    use_alarm = hasattr(signal, "SIGALRM")
+
     for model_name in models:
-        for attempt in range(1, 3):
-            try:
-                print(f"모델 분석 시도: {model_name} ({attempt}/2)")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[uploaded, prompt],
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=ShortsPlan,
-                    ),
-                )
-                print(f"분석 성공 모델: {model_name}")
-                return response
-            except (errors.ServerError, errors.APIError) as e:
-                last_error = e
-                code = getattr(e, "code", None)
-                if code in (400, 403, 404, 429):
-                    print(f"{model_name} 사용 불가({code}) → 다음 모델로 전환합니다.")
-                    break
-                if attempt < 2:
-                    print(f"{model_name} 일시 과부하({code}). 20초 후 재시도합니다...")
-                    time.sleep(20)
-                else:
-                    print(f"{model_name} 과부하 지속({code}) → 다음 대체 모델로 전환합니다.")
-    raise last_error
+        print(f"모델 분석 시도: {model_name}")
+        if use_alarm:
+            signal.signal(signal.SIGALRM, _timeout_handler)
+            signal.alarm(CALL_TIMEOUT_SEC)
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[uploaded, prompt],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ShortsPlan,
+                ),
+            )
+            print(f"분석 성공 모델: {model_name}")
+            return response, model_name
+        except ModelCallTimeout as e:
+            last_error = TimeoutError(str(e))
+            print(f"{model_name} 응답 지연({CALL_TIMEOUT_SEC}초 초과) → 다음 모델로 즉시 전환합니다.")
+        except Exception as e:
+            last_error = e
+            print(f"{model_name} 호출 오류({type(e).__name__}: {e}) → 다음 모델로 전환합니다.")
+        finally:
+            if use_alarm:
+                signal.alarm(0)
+
+    raise last_error or RuntimeError("사용 가능한 Gemini 모델이 없습니다.")
 
 
 # --- 4. 마크다운 리포트 변환 ---
@@ -270,8 +287,14 @@ def main():
                 print(f"Gemini 파일 처리 실패: {v['name']}")
                 continue
 
-            # 분석 및 JSON 생성 (과부하 시 대체 모델 자동 전환)
-            response = generate_plan_with_fallback(client, uploaded, prompt, candidate_models)
+            # 분석 및 JSON 생성 (90초 초과·네트워크 끊김·API 오류 시 다음 모델로 즉시 전환)
+            response, used_model = generate_plan_with_fallback(
+                client, uploaded, prompt, candidate_models
+            )
+            if used_model in candidate_models:
+                candidate_models.remove(used_model)
+                candidate_models.insert(0, used_model)
+
             plan = ShortsPlan.model_validate_json(response.text)
 
             # Apps Script 웹훅을 통해 본인 드라이브 용량으로 저장
