@@ -17,8 +17,8 @@ from googleapiclient.http import MediaIoBaseDownload
 from pydantic import BaseModel, Field
 
 KST = timezone(timedelta(hours=9))
-PRIMARY_MODEL = "gemini-3.7-flash"
-CALL_TIMEOUT_SEC = 90
+PRIMARY_MODEL = "gemini-3.6-flash"
+CALL_TIMEOUT_SEC = 180
 
 
 class ModelCallTimeout(BaseException):
@@ -29,8 +29,11 @@ def _timeout_handler(signum, frame):
     raise ModelCallTimeout(f"{CALL_TIMEOUT_SEC}초 응답 시간 초과")
 
 
-# --- 1. 출력 JSON 구조 정의 ---
+# --- 1. 통합 기획안 출력 JSON 구조 정의 ---
 class CutTimestamp(BaseModel):
+    source_video: str = Field(
+        description="해당 장면이 포함된 원본 영상 파일명 (예: 20261130_105928.mp4)"
+    )
     start: str = Field(description="시작 시간 (예: 00:02)")
     end: str = Field(description="종료 시간 (예: 00:05)")
     description: str = Field(description="장면 설명 및 편집 포인트")
@@ -40,19 +43,26 @@ class ConceptA(BaseModel):
     hook_3sec: str = Field(description="초반 3초 후킹 멘트 또는 화면 지시")
     recommended_title: str = Field(description="유튜브 쇼츠 추천 제목")
     estimated_duration_sec: int = Field(description="예상 최종 길이(초)")
-    cuts: List[CutTimestamp] = Field(description="핵심 컷 타임스탬프 목록")
+    cuts: List[CutTimestamp] = Field(
+        description="여러 클립에서 선별해 편집 순서대로 나열한 핵심 컷 타임스탬프 목록"
+    )
 
 
 class ConceptB(BaseModel):
     bgm_mood: str = Field(description="어울리는 BGM 분위기 및 스타일")
     subtitle_tone: str = Field(description="자막 톤앤매너 및 예시 문구")
-    cuts: List[CutTimestamp] = Field(description="감성 컷 타임스탬프 목록")
+    cuts: List[CutTimestamp] = Field(
+        description="여러 클립에서 선별해 스토리 흐름대로 나열한 감성 컷 타임스탬프 목록"
+    )
 
 
-class ShortsPlan(BaseModel):
-    video_summary: str = Field(description="원본 영상의 전반적인 내용 3줄 요약")
-    concept_a_info: ConceptA = Field(description="컨셉 A: 정보/핵심 요약형")
-    concept_b_vlog: ConceptB = Field(description="컨셉 B: 감성/브이로그형")
+class DailyShortsPlan(BaseModel):
+    source_videos: List[str] = Field(
+        default_factory=list, description="분석에 포함된 원본 영상 파일명 목록"
+    )
+    video_summary: str = Field(description="오늘 촬영한 전체 영상의 흐름과 핵심 내용 종합 요약")
+    concept_a_info: ConceptA = Field(description="컨셉 A: 정보/핵심 요약형 통합 쇼츠")
+    concept_b_vlog: ConceptB = Field(description="컨셉 B: 감성/브이로그형 통합 쇼츠")
 
 
 # --- 2. 구글 드라이브 읽기(서비스 계정) & 쓰기(Apps Script 웹훅) ---
@@ -78,15 +88,35 @@ def list_today_videos(service, folder_id: str):
     results = service.files().list(
         q=query, fields="files(id, name, createdTime)"
     ).execute()
+    videos = results.get("files", [])
+    videos.sort(key=lambda x: x["name"])
+    return videos
+
+
+def get_today_plan_files(service, folder_id: str, today_str: str):
+    query = (
+        f"'{folder_id}' in parents and name contains '{today_str}' "
+        f"and name contains '_daily_shorts_plan.json' and trashed = false"
+    )
+    results = service.files().list(
+        q=query,
+        orderBy="createdTime desc",
+        fields="files(id, name, createdTime)",
+    ).execute()
     return results.get("files", [])
 
 
-def list_existing_filenames(service, folder_id: str) -> set:
-    query = f"'{folder_id}' in parents and trashed = false"
-    results = service.files().list(
-        q=query, fields="files(name)", pageSize=1000
-    ).execute()
-    return {f["name"] for f in results.get("files", [])}
+def read_json_file(service, file_id: str) -> dict:
+    try:
+        request = service.files().get_media(fileId=file_id)
+        buf = io.BytesIO()
+        downloader = MediaIoBaseDownload(buf, request)
+        done = False
+        while not done:
+            _, done = downloader.next_chunk()
+        return json.loads(buf.getvalue().decode("utf-8"))
+    except Exception:
+        return {}
 
 
 def download_file(service, file_id: str, dest_path: str):
@@ -136,7 +166,7 @@ def upload_text_file(folder_id: str, filename: str, content: str, mime_type: str
         raise RuntimeError(f"Apps Script 업로드 실패: {result.get('message')}")
 
 
-# --- 3. 안정적인 모델 우선 정렬 및 90초 타임아웃·네트워크 오류 폴백 ---
+# --- 3. 안정적인 모델 우선 정렬 및 타임아웃·오류 폴백 ---
 def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[str]:
     candidates = [preferred_model]
     try:
@@ -153,7 +183,7 @@ def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[s
             if any(
                 skip in lower
                 for skip in (
-                    "embedding", "imagen", "veo", "tts", "preview", "exp",
+                    "embedding", "imagen", "image", "veo", "tts", "preview", "exp",
                     "audio", "live", "computer", "robotics", "deep-research"
                 )
             ):
@@ -173,26 +203,26 @@ def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[s
     return candidates[:5]
 
 
-def generate_plan_with_fallback(client, uploaded, prompt: str, models: List[str]):
+def generate_plan_with_fallback(client, contents: list, models: List[str]):
     last_error = None
     use_alarm = hasattr(signal, "SIGALRM")
 
     for model_name in models:
-        print(f"모델 분석 시도: {model_name}")
+        print(f"통합 모델 분석 시도: {model_name}")
         if use_alarm:
             signal.signal(signal.SIGALRM, _timeout_handler)
             signal.alarm(CALL_TIMEOUT_SEC)
         try:
             response = client.models.generate_content(
                 model=model_name,
-                contents=[uploaded, prompt],
+                contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=ShortsPlan,
+                    response_schema=DailyShortsPlan,
                 ),
             )
-            print(f"분석 성공 모델: {model_name}")
-            return response, model_name
+            print(f"통합 분석 성공 모델: {model_name}")
+            return response
         except ModelCallTimeout as e:
             last_error = TimeoutError(str(e))
             print(f"{model_name} 응답 지연({CALL_TIMEOUT_SEC}초 초과) → 다음 모델로 즉시 전환합니다.")
@@ -206,12 +236,19 @@ def generate_plan_with_fallback(client, uploaded, prompt: str, models: List[str]
     raise last_error or RuntimeError("사용 가능한 Gemini 모델이 없습니다.")
 
 
-# --- 4. 마크다운 리포트 변환 ---
-def format_markdown(video_name: str, plan: ShortsPlan) -> str:
+# --- 4. 통합 마크다운 리포트 변환 ---
+def format_markdown(today_str: str, video_names: List[str], plan: DailyShortsPlan) -> str:
     lines = [
-        f"# 🎬 쇼츠 기획안: {video_name}",
+        f"# 🎬 {today_str} 오늘의 통합 쇼츠 기획안",
         "",
-        "## 📌 영상 요약",
+        f"## 📂 분석에 포함된 영상 ({len(video_names)}개)",
+    ]
+    for idx, name in enumerate(video_names, 1):
+        lines.append(f"{idx}. `{name}`")
+
+    lines += [
+        "",
+        "## 📌 오늘의 영상 종합 요약",
         plan.video_summary,
         "",
         "---",
@@ -219,10 +256,10 @@ def format_markdown(video_name: str, plan: ShortsPlan) -> str:
         f"- **3초 후킹:** {plan.concept_a_info.hook_3sec}",
         f"- **추천 제목:** {plan.concept_a_info.recommended_title}",
         f"- **예상 길이:** {plan.concept_a_info.estimated_duration_sec}초",
-        "- **주요 컷 타임스탬프:**",
+        "- **주요 컷 편집 순서:**",
     ]
-    for c in plan.concept_a_info.cuts:
-        lines.append(f"  - `{c.start} ~ {c.end}`: {c.description}")
+    for idx, c in enumerate(plan.concept_a_info.cuts, 1):
+        lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start} ~ {c.end}`): {c.description}")
 
     lines += [
         "",
@@ -230,10 +267,10 @@ def format_markdown(video_name: str, plan: ShortsPlan) -> str:
         "## 🌿 컨셉 B: 감성 / 브이로그형",
         f"- **추천 BGM:** {plan.concept_b_vlog.bgm_mood}",
         f"- **자막 톤:** {plan.concept_b_vlog.subtitle_tone}",
-        "- **주요 컷 타임스탬프:**",
+        "- **주요 컷 편집 순서:**",
     ]
-    for c in plan.concept_b_vlog.cuts:
-        lines.append(f"  - `{c.start} ~ {c.end}`: {c.description}")
+    for idx, c in enumerate(plan.concept_b_vlog.cuts, 1):
+        lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start} ~ {c.end}`): {c.description}")
 
     return "\n".join(lines)
 
@@ -251,70 +288,106 @@ def main():
         print("오늘(한국 시간 기준) 새로 올라온 영상이 없습니다.")
         return
 
-    existing_files = list_existing_filenames(drive, folder_id)
+    now_kst = datetime.now(KST)
+    today_str = now_kst.strftime("%Y%m%d")
+    current_video_names = [v["name"] for v in videos]
+
+    # 이미 오늘 동일 영상 목록으로 통합 기획안이 만들어져 있는지 확인
+    existing_plans = get_today_plan_files(drive, folder_id, today_str)
+    if existing_plans:
+        latest_plan = read_json_file(drive, existing_plans[0]["id"])
+        prev_videos = set(latest_plan.get("source_videos", []))
+        if set(current_video_names).issubset(prev_videos):
+            print(
+                f"오늘 영상 {len(current_video_names)}개는 이미 통합 기획안"
+                f"({existing_plans[0]['name']})에 반영되어 있어 건너뜁니다."
+            )
+            return
+
     candidate_models = get_candidate_models(client, PRIMARY_MODEL)
     print(f"사용 예정 모델 순서: {candidate_models}")
+    print(f"통합 분석 대상 영상 ({len(videos)}개): {current_video_names}")
 
     prompt = (
-        "너는 유튜브 쇼츠 전문 PD다. 업로드된 영상의 화면 변화, 표정, 행동, 오디오와 대사를 "
-        "종합적으로 분석해 두 가지 버전(정보/핵심 요약형, 감성/브이로그형)의 쇼츠 편집 기획안을 작성해라. "
-        "모든 타임스탬프는 실제 영상 길이에 맞춰 정확하게 표기하고, 한국어로 작성해라."
+        "너는 유튜브 쇼츠 전문 PD다. 위에 첨부된 여러 개의 영상 클립은 오늘 하루 동안 촬영된 원본들이다. "
+        "모든 영상의 화면 변화, 표정, 행동, 오디오와 대사를 종합적으로 이해한 뒤, "
+        "클립들 중 하이라이트 장면만 유기적으로 이어 붙여 완성하는 '1개의 통합 쇼츠' 편집 기획안을 "
+        "두 가지 컨셉(정보/핵심 요약형, 감성/브이로그형)으로 작성해라. "
+        "각 컷 타임스탬프에는 반드시 정확한 원본 영상 파일명(source_video)과 해당 영상 내의 시간(start, end)을 표기하고, "
+        "모든 내용은 한국어로 작성해라."
     )
 
-    today_str = datetime.now(KST).strftime("%Y%m%d")
+    local_paths = []
+    all_uploaded_files = []
+    ready_items = []
 
-    for v in videos:
-        base_name = os.path.splitext(v["name"])[0]
-        plan_filename = f"{today_str}_{base_name}_plan.json"
-        if plan_filename in existing_files:
-            print(f"이미 분석 완료된 영상이라 건너뜁니다: {v['name']}")
-            continue
-
-        print(f"분석 시작: {v['name']}")
-        local_path = f"/tmp/{v['name']}"
-        uploaded = None
-
-        try:
+    try:
+        for v in videos:
+            print(f"다운로드 및 업로드 중: {v['name']}")
+            local_path = f"/tmp/{v['id']}_{v['name']}"
             download_file(drive, v["id"], local_path)
+            local_paths.append(local_path)
 
-            # Gemini File API 업로드 및 처리 대기
             uploaded = client.files.upload(file=local_path)
+            all_uploaded_files.append(uploaded)
+
             while uploaded.state.name == "PROCESSING":
                 time.sleep(5)
                 uploaded = client.files.get(name=uploaded.name)
 
             if uploaded.state.name == "FAILED":
-                print(f"Gemini 파일 처리 실패: {v['name']}")
+                print(f"Gemini 파일 처리 실패(제외됨): {v['name']}")
                 continue
 
-            # 분석 및 JSON 생성 (90초 초과·네트워크 끊김·API 오류 시 다음 모델로 즉시 전환)
-            response, used_model = generate_plan_with_fallback(
-                client, uploaded, prompt, candidate_models
-            )
-            if used_model in candidate_models:
-                candidate_models.remove(used_model)
-                candidate_models.insert(0, used_model)
+            ready_items.append((v["name"], uploaded))
 
-            plan = ShortsPlan.model_validate_json(response.text)
+        if not ready_items:
+            print("분석 가능한 영상이 없어 종료합니다.")
+            return
 
-            # Apps Script 웹훅을 통해 본인 드라이브 용량으로 저장
-            upload_text_file(
-                folder_id, plan_filename,
-                plan.model_dump_json(indent=2), "application/json"
-            )
-            upload_text_file(
-                folder_id, f"{today_str}_{base_name}_report.md",
-                format_markdown(v["name"], plan), "text/markdown"
-            )
-            print(f"드라이브 저장 완료: {v['name']}")
-        finally:
-            if uploaded is not None:
-                try:
-                    client.files.delete(name=uploaded.name)
-                except Exception:
-                    pass
-            if os.path.exists(local_path):
-                os.remove(local_path)
+        contents = [
+            "아래는 오늘 업로드된 원본 영상 클립 목록이다. 각 파일명과 영상을 정확히 매칭하여 통합 기획안을 작성해라."
+        ]
+        for name, uploaded in ready_items:
+            contents.append(f"### 원본 영상 파일명: {name}")
+            contents.append(uploaded)
+        contents.append(prompt)
+
+        response = generate_plan_with_fallback(client, contents, candidate_models)
+        plan = DailyShortsPlan.model_validate_json(response.text)
+
+        analyzed_names = [name for name, _ in ready_items]
+        plan.source_videos = analyzed_names
+
+        # 당일 최초 실행이면 날짜명, 추가 영상이 생겨 재분석한 경우 시각을 덧붙여 저장
+        file_prefix = (
+            f"{today_str}_{now_kst.strftime('%H%M')}_daily_shorts"
+            if existing_plans
+            else f"{today_str}_daily_shorts"
+        )
+
+        upload_text_file(
+            folder_id,
+            f"{file_prefix}_plan.json",
+            plan.model_dump_json(indent=2),
+            "application/json",
+        )
+        upload_text_file(
+            folder_id,
+            f"{file_prefix}_report.md",
+            format_markdown(today_str, analyzed_names, plan),
+            "text/markdown",
+        )
+        print(f"통합 기획안 드라이브 저장 완료: {file_prefix}_report.md ({len(analyzed_names)}개 영상 통합)")
+    finally:
+        for uploaded in all_uploaded_files:
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
+        for path in local_paths:
+            if os.path.exists(path):
+                os.remove(path)
 
 
 if __name__ == "__main__":
