@@ -1,0 +1,46 @@
+name: Render Shorts Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      concept:
+        description: '선택할 컨셉 (A, B, CUSTOM)'
+        required: true
+        default: 'A'
+      plan_file_id:
+        description: '사용할 기획안 JSON의 Google Drive 파일 ID (비워두면 최신 파일)'
+        required: false
+        default: ''
+      target_date:
+        description: '기획안 날짜 (YYYYMMDD, 비워두면 최신 파일)'
+        required: false
+        default: ''
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+
+      - name: Render and send Shorts video
+        env:
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SELECTED_CONCEPT: ${{ github.event.inputs.concept }}
+          PLAN_FILE_ID: ${{ github.event.inputs.plan_file_id }}
+          TARGET_DATE: ${{ github.event.inputs.target_date }}
+        run: python render_shorts.py
