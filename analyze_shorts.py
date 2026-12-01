@@ -7,7 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from typing import List
+from typing import List, Optional
 
 from google import genai
 from google.genai import types
@@ -32,7 +32,7 @@ def _timeout_handler(signum, frame):
 # --- 1. 통합 기획안 출력 JSON 구조 정의 ---
 class CutTimestamp(BaseModel):
     source_video: str = Field(
-        description="해당 장면이 포함된 원본 영상 파일명 (예: 20261130_105928.mp4)"
+        description="해당 장면이 포함된 원본 영상 파일명 (예: 20261201_105928.mp4)"
     )
     start: str = Field(description="시작 시간 (예: 00:02)")
     end: str = Field(description="종료 시간 (예: 00:05)")
@@ -128,7 +128,9 @@ def download_file(service, file_id: str, dest_path: str):
             _, done = downloader.next_chunk()
 
 
-def upload_text_file(folder_id: str, filename: str, content: str, mime_type: str):
+def upload_text_file(
+    folder_id: str, filename: str, content: str, mime_type: str
+) -> Optional[str]:
     webhook_url = os.environ["APPS_SCRIPT_WEBHOOK_URL"].strip()
     webhook_token = os.environ["APPS_SCRIPT_WEBHOOK_TOKEN"].strip()
 
@@ -165,8 +167,69 @@ def upload_text_file(folder_id: str, filename: str, content: str, mime_type: str
     if result.get("status") != "ok":
         raise RuntimeError(f"Apps Script 업로드 실패: {result.get('message')}")
 
+    return result.get("fileId")
 
-# --- 3. 안정적인 모델 우선 정렬 및 타임아웃·오류 폴백 ---
+
+# --- 3. 텔레그램 알림 전송 (긴 메시지 자동 분할) ---
+def split_message(text: str, max_len: int = 3800) -> List[str]:
+    if len(text) <= max_len:
+        return [text]
+    chunks = []
+    current = []
+    current_len = 0
+    for line in text.splitlines(keepends=True):
+        if current_len + len(line) > max_len and current:
+            chunks.append("".join(current).rstrip())
+            current = []
+            current_len = 0
+        while len(line) > max_len:
+            chunks.append(line[:max_len])
+            line = line[max_len:]
+        current.append(line)
+        current_len += len(line)
+    if current:
+        chunks.append("".join(current).rstrip())
+    return chunks
+
+
+def send_telegram_message(text: str):
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        print("텔레그램 Secret이 없어 알림 발송을 건너뜁니다.")
+        return
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    chunks = split_message(text)
+
+    for idx, chunk in enumerate(chunks, 1):
+        body = f"[{idx}/{len(chunks)}]\n{chunk}" if len(chunks) > 1 else chunk
+        payload = json.dumps({
+            "chat_id": chat_id,
+            "text": body,
+            "disable_web_page_preview": True,
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"텔레그램 전송 HTTP 오류({e.code}): {err_body[:300]}") from e
+
+        if not result.get("ok"):
+            raise RuntimeError(f"텔레그램 전송 실패: {result}")
+
+    print(f"텔레그램 알림 전송 완료 ({len(chunks)}건)")
+
+
+# --- 4. 안정적인 모델 우선 정렬 및 타임아웃·오류 폴백 ---
 def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[str]:
     candidates = [preferred_model]
     try:
@@ -236,7 +299,7 @@ def generate_plan_with_fallback(client, contents: list, models: List[str]):
     raise last_error or RuntimeError("사용 가능한 Gemini 모델이 없습니다.")
 
 
-# --- 4. 통합 마크다운 리포트 변환 ---
+# --- 5. 리포트 포맷 변환 (드라이브용 Markdown / 텔레그램용 텍스트) ---
 def format_markdown(today_str: str, video_names: List[str], plan: DailyShortsPlan) -> str:
     lines = [
         f"# 🎬 {today_str} 오늘의 통합 쇼츠 기획안",
@@ -275,7 +338,50 @@ def format_markdown(today_str: str, video_names: List[str], plan: DailyShortsPla
     return "\n".join(lines)
 
 
-# --- 5. 메인 실행 ---
+def format_telegram_text(
+    today_str: str,
+    video_names: List[str],
+    plan: DailyShortsPlan,
+    report_file_id: Optional[str] = None,
+) -> str:
+    lines = [
+        f"🎬 [{today_str}] 오늘의 통합 쇼츠 기획안",
+        f"📂 포함 영상 ({len(video_names)}개): {', '.join(video_names)}",
+        "",
+        "📌 영상 종합 요약",
+        plan.video_summary,
+        "",
+        "━━━━━━━━━━━━━━",
+        "💡 컨셉 A: 정보 / 핵심 요약형",
+        f"• 3초 후킹: {plan.concept_a_info.hook_3sec}",
+        f"• 추천 제목: {plan.concept_a_info.recommended_title}",
+        f"• 예상 길이: {plan.concept_a_info.estimated_duration_sec}초",
+        "• 편집 순서:",
+    ]
+    for idx, c in enumerate(plan.concept_a_info.cuts, 1):
+        lines.append(f"  {idx}. {c.source_video} ({c.start}~{c.end}) - {c.description}")
+
+    lines += [
+        "",
+        "━━━━━━━━━━━━━━",
+        "🌿 컨셉 B: 감성 / 브이로그형",
+        f"• 추천 BGM: {plan.concept_b_vlog.bgm_mood}",
+        f"• 자막 톤: {plan.concept_b_vlog.subtitle_tone}",
+        "• 편집 순서:",
+    ]
+    for idx, c in enumerate(plan.concept_b_vlog.cuts, 1):
+        lines.append(f"  {idx}. {c.source_video} ({c.start}~{c.end}) - {c.description}")
+
+    if report_file_id:
+        lines += [
+            "",
+            f"🔗 드라이브 원본 리포트: https://drive.google.com/file/d/{report_file_id}/view",
+        ]
+
+    return "\n".join(lines)
+
+
+# --- 6. 메인 실행 ---
 def main():
     sys.stdout.reconfigure(line_buffering=True)
 
@@ -292,7 +398,6 @@ def main():
     today_str = now_kst.strftime("%Y%m%d")
     current_video_names = [v["name"] for v in videos]
 
-    # 이미 오늘 동일 영상 목록으로 통합 기획안이 만들어져 있는지 확인
     existing_plans = get_today_plan_files(drive, folder_id, today_str)
     if existing_plans:
         latest_plan = read_json_file(drive, existing_plans[0]["id"])
@@ -359,7 +464,6 @@ def main():
         analyzed_names = [name for name, _ in ready_items]
         plan.source_videos = analyzed_names
 
-        # 당일 최초 실행이면 날짜명, 추가 영상이 생겨 재분석한 경우 시각을 덧붙여 저장
         file_prefix = (
             f"{today_str}_{now_kst.strftime('%H%M')}_daily_shorts"
             if existing_plans
@@ -372,13 +476,18 @@ def main():
             plan.model_dump_json(indent=2),
             "application/json",
         )
-        upload_text_file(
+        report_file_id = upload_text_file(
             folder_id,
             f"{file_prefix}_report.md",
             format_markdown(today_str, analyzed_names, plan),
             "text/markdown",
         )
         print(f"통합 기획안 드라이브 저장 완료: {file_prefix}_report.md ({len(analyzed_names)}개 영상 통합)")
+
+        telegram_text = format_telegram_text(
+            today_str, analyzed_names, plan, report_file_id
+        )
+        send_telegram_message(telegram_text)
     finally:
         for uploaded in all_uploaded_files:
             try:
