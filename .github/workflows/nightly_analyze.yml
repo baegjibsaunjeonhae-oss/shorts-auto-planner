@@ -2,8 +2,7 @@ name: Nightly Shorts Analyzer
 
 on:
   schedule:
-    # 매일 밤 23:00 KST (UTC 14:00)
-    - cron: '0 14 * * *'
+    - cron: '0 14 * * *' # 매일 밤 11시 (한국 시간 KST 23:00 = UTC 14:00)
   workflow_dispatch:
 
 jobs:
@@ -18,16 +17,17 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
-        run: pip install -r requirements.txt
+      - name: Install FFmpeg and dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
 
       - name: Run Shorts analysis
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
           APPS_SCRIPT_WEBHOOK_TOKEN: ${{ secrets.APPS_SCRIPT_WEBHOOK_TOKEN }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python analyze_shorts.py
