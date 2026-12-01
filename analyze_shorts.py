@@ -2,12 +2,12 @@ import io
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from google import genai
 from google.genai import types
@@ -19,6 +19,9 @@ from pydantic import BaseModel, Field
 KST = timezone(timedelta(hours=9))
 PRIMARY_MODEL = "gemini-3.6-flash"
 CALL_TIMEOUT_SEC = 180
+LEDGER_FILENAME = "_processed_videos.json"
+
+BgmStyleType = Literal["cute", "upbeat", "calm", "emotional", "groovy"]
 
 
 class ModelCallTimeout(BaseException):
@@ -29,43 +32,46 @@ def _timeout_handler(signum, frame):
     raise ModelCallTimeout(f"{CALL_TIMEOUT_SEC}초 응답 시간 초과")
 
 
-# --- 1. 통합 기획안 출력 JSON 구조 정의 ---
 class CutTimestamp(BaseModel):
-    source_video: str = Field(
-        description="해당 장면이 포함된 원본 영상 파일명 (예: 20261201_105928.mp4)"
-    )
-    start: str = Field(description="시작 시간 (예: 00:02)")
-    end: str = Field(description="종료 시간 (예: 00:05)")
+    source_video: str = Field(description="원본 영상 파일명 (예: 20261202_105928.mp4)")
+    start: str = Field(description="시작 시간 (MM:SS 형식)")
+    end: str = Field(description="종료 시간 (MM:SS 형식)")
+    editorial_caption: str = Field(description="대사가 없는 장면에서 보조로 띄울 짧은 상황 자막 (10~16자)")
     description: str = Field(description="장면 설명 및 편집 포인트")
 
 
 class ConceptA(BaseModel):
-    hook_3sec: str = Field(description="초반 3초 후킹 멘트 또는 화면 지시")
-    recommended_title: str = Field(description="유튜브 쇼츠 추천 제목")
+    top_title: str = Field(description="상단 고정 타이틀 (12~20자 한글)")
+    hook_3sec: str = Field(description="상단 배지용 3초 후킹 문구 (14자 이내)")
+    recommended_title: str = Field(description="유튜브 업로드용 제목")
+    bgm_style: BgmStyleType = Field(description="'cute', 'upbeat', 'groovy', 'calm', 'emotional'")
     estimated_duration_sec: int = Field(description="예상 최종 길이(초)")
-    cuts: List[CutTimestamp] = Field(
-        description="여러 클립에서 선별해 편집 순서대로 나열한 핵심 컷 타임스탬프 목록"
-    )
+    cuts: List[CutTimestamp] = Field(description="1.5~4초 단위 빠른 호흡의 하이라이트 컷")
 
 
 class ConceptB(BaseModel):
-    bgm_mood: str = Field(description="어울리는 BGM 분위기 및 스타일")
-    subtitle_tone: str = Field(description="자막 톤앤매너 및 예시 문구")
-    cuts: List[CutTimestamp] = Field(
-        description="여러 클립에서 선별해 스토리 흐름대로 나열한 감성 컷 타임스탬프 목록"
-    )
+    top_title: str = Field(description="상단 고정 감성 타이틀 (12~20자 한글)")
+    bgm_mood: str = Field(description="어울리는 BGM 분위기 설명")
+    bgm_style: BgmStyleType = Field(description="'calm', 'emotional', 또는 'cute'")
+    subtitle_tone: str = Field(description="상단 배지용 짧은 감성 키워드 (14자 이내)")
+    cuts: List[CutTimestamp] = Field(description="자연스럽게 이어지는 감성 스토리 컷")
 
 
-class DailyShortsPlan(BaseModel):
-    source_videos: List[str] = Field(
-        default_factory=list, description="분석에 포함된 원본 영상 파일명 목록"
-    )
-    video_summary: str = Field(description="오늘 촬영한 전체 영상의 흐름과 핵심 내용 종합 요약")
-    concept_a_info: ConceptA = Field(description="컨셉 A: 정보/핵심 요약형 통합 쇼츠")
-    concept_b_vlog: ConceptB = Field(description="컨셉 B: 감성/브이로그형 통합 쇼츠")
+class ShortsThemePlan(BaseModel):
+    plan_id: str = Field(description="기획안 번호 ('1', '2', '3'...)")
+    theme_title: str = Field(description="주제 묶음 제목")
+    grouping_reason: str = Field(description="같은 쇼츠로 묶은 이유 (장소·복장·상황 일치 근거)")
+    source_videos: List[str] = Field(description="이 기획안에 포함된 원본 영상 파일명 목록")
+    video_summary: str = Field(description="해당 주제 클립 요약")
+    concept_a_info: ConceptA = Field(description="컨셉 A: 템포 빠른 하이라이트형")
+    concept_b_vlog: ConceptB = Field(description="컨셉 B: 감성/브이로그형")
 
 
-# --- 2. 구글 드라이브 읽기(서비스 계정) & 쓰기(Apps Script 웹훅) ---
+class DailyShortsBundle(BaseModel):
+    plans: List[ShortsThemePlan] = Field(description="맥락이 일치하는 클립끼리 묶은 독립 쇼츠 기획안 목록")
+    unassigned_videos: List[str] = Field(default_factory=list, description="제외된 파일명 목록")
+
+
 def get_drive_service():
     creds_info = json.loads(os.environ["GDRIVE_SERVICE_ACCOUNT_JSON"])
     creds = service_account.Credentials.from_service_account_info(
@@ -74,36 +80,27 @@ def get_drive_service():
     return build("drive", "v3", credentials=creds)
 
 
-def list_today_videos(service, folder_id: str):
-    now_kst = datetime.now(KST)
-    start_of_today_utc = (
-        now_kst.replace(hour=0, minute=0, second=0, microsecond=0)
-        .astimezone(timezone.utc)
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-    )
+def list_recent_unprocessed_videos(service, folder_id: str, processed_ids: set):
+    cutoff_utc = (datetime.now(timezone.utc) - timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ")
     query = (
         f"'{folder_id}' in parents and mimeType contains 'video/' "
-        f"and createdTime >= '{start_of_today_utc}' and trashed = false"
+        f"and not name contains '_FINAL.mp4' "
+        f"and createdTime >= '{cutoff_utc}' and trashed = false"
     )
     results = service.files().list(
-        q=query, fields="files(id, name, createdTime)"
+        q=query, pageSize=50, fields="files(id, name, createdTime)"
     ).execute()
-    videos = results.get("files", [])
+    videos = [v for v in results.get("files", []) if v["id"] not in processed_ids]
     videos.sort(key=lambda x: x["name"])
     return videos
 
 
-def get_today_plan_files(service, folder_id: str, today_str: str):
-    query = (
-        f"'{folder_id}' in parents and name contains '{today_str}' "
-        f"and name contains '_daily_shorts_plan.json' and trashed = false"
-    )
-    results = service.files().list(
-        q=query,
-        orderBy="createdTime desc",
-        fields="files(id, name, createdTime)",
-    ).execute()
-    return results.get("files", [])
+def find_file_by_name(service, folder_id: str, filename: str) -> Optional[dict]:
+    safe_name = filename.replace("\\", "\\\\").replace("'", "\\'")
+    query = f"'{folder_id}' in parents and name = '{safe_name}' and trashed = false"
+    res = service.files().list(q=query, pageSize=1, fields="files(id, name)").execute()
+    files = res.get("files", [])
+    return files[0] if files else None
 
 
 def read_json_file(service, file_id: str) -> dict:
@@ -128,8 +125,8 @@ def download_file(service, file_id: str, dest_path: str):
             _, done = downloader.next_chunk()
 
 
-def upload_text_file(
-    folder_id: str, filename: str, content: str, mime_type: str
+def upload_text_via_webhook(
+    folder_id: str, filename: str, content: str, mime_type: str, existing_file_id: str = ""
 ) -> Optional[str]:
     webhook_url = os.environ["APPS_SCRIPT_WEBHOOK_URL"].strip()
     webhook_token = os.environ["APPS_SCRIPT_WEBHOOK_TOKEN"].strip()
@@ -140,6 +137,7 @@ def upload_text_file(
         "filename": filename,
         "content": content,
         "mimeType": mime_type,
+        "existingFileId": existing_file_id,
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -148,130 +146,60 @@ def upload_text_file(
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            raw_body = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"Apps Script HTTP 오류({e.code}): {err_body[:300]}") from e
-
-    try:
-        result = json.loads(raw_body)
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            "Apps Script가 JSON이 아닌 페이지를 반환했습니다. "
-            "웹 앱 배포 시 '액세스 권한'이 '모든 사용자'로 되어 있는지 확인하세요."
-        ) from e
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
 
     if result.get("status") != "ok":
         raise RuntimeError(f"Apps Script 업로드 실패: {result.get('message')}")
-
     return result.get("fileId")
 
 
-# --- 3. 텔레그램 알림 전송 (긴 메시지 자동 분할) ---
-def split_message(text: str, max_len: int = 3800) -> List[str]:
-    if len(text) <= max_len:
-        return [text]
-    chunks = []
-    current = []
-    current_len = 0
-    for line in text.splitlines(keepends=True):
-        if current_len + len(line) > max_len and current:
-            chunks.append("".join(current).rstrip())
-            current = []
-            current_len = 0
-        while len(line) > max_len:
-            chunks.append(line[:max_len])
-            line = line[max_len:]
-        current.append(line)
-        current_len += len(line)
-    if current:
-        chunks.append("".join(current).rstrip())
-    return chunks
-
-
-def send_telegram_message(text: str):
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not bot_token or not chat_id:
-        print("텔레그램 Secret이 없어 알림 발송을 건너뜁니다.")
-        return
-
-    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    chunks = split_message(text)
-
-    for idx, chunk in enumerate(chunks, 1):
-        body = f"[{idx}/{len(chunks)}]\n{chunk}" if len(chunks) > 1 else chunk
-        payload = json.dumps({
-            "chat_id": chat_id,
-            "text": body,
-            "disable_web_page_preview": True,
-        }).encode("utf-8")
-
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
+def make_analysis_proxy(src_path: str, proxy_path: str) -> str:
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", src_path,
+                "-vf", "scale='min(480,iw)':-2,fps=15",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+                "-c:a", "aac", "-b:a", "64k",
+                proxy_path,
+            ],
+            check=True,
+            capture_output=True,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="ignore")
-            raise RuntimeError(f"텔레그램 전송 HTTP 오류({e.code}): {err_body[:300]}") from e
-
-        if not result.get("ok"):
-            raise RuntimeError(f"텔레그램 전송 실패: {result}")
-
-    print(f"텔레그램 알림 전송 완료 ({len(chunks)}건)")
+        return proxy_path
+    except Exception:
+        return src_path
 
 
-# --- 4. 안정적인 모델 우선 정렬 및 타임아웃·오류 폴백 ---
 def get_candidate_models(client, preferred_model: str = PRIMARY_MODEL) -> List[str]:
     candidates = [preferred_model]
     try:
         normal_flash = []
-        demoted = []
         for m in client.models.list():
             name = (m.name or "").replace("models/", "")
             actions = getattr(m, "supported_actions", None) or []
             if "generateContent" not in actions:
                 continue
             lower = name.lower()
-            if not lower.startswith("gemini-"):
+            if not lower.startswith("gemini-") or "flash" not in lower:
                 continue
-            if any(
-                skip in lower
-                for skip in (
-                    "embedding", "imagen", "image", "veo", "tts", "preview", "exp",
-                    "audio", "live", "computer", "robotics", "deep-research"
-                )
-            ):
+            if any(s in lower for s in ("embedding", "image", "veo", "tts", "preview", "exp", "audio", "live", "3.8-flash")):
                 continue
-            if name in candidates:
-                continue
-            if "3.8-flash" in lower:
-                demoted.append(name)
-            elif "flash" in lower:
+            if name not in candidates:
                 normal_flash.append(name)
-
         normal_flash.sort(reverse=True)
-        candidates.extend(normal_flash + demoted)
-    except Exception as e:
-        print(f"대체 모델 조회 실패(기본 모델만 사용): {e}")
-
+        candidates.extend(normal_flash)
+    except Exception:
+        pass
     return candidates[:5]
 
 
 def generate_plan_with_fallback(client, contents: list, models: List[str]):
     last_error = None
     use_alarm = hasattr(signal, "SIGALRM")
-
     for model_name in models:
-        print(f"통합 모델 분석 시도: {model_name}")
+        print(f"주제별 분류 분석 시도: {model_name}")
         if use_alarm:
             signal.signal(signal.SIGALRM, _timeout_handler)
             signal.alarm(CALL_TIMEOUT_SEC)
@@ -281,222 +209,139 @@ def generate_plan_with_fallback(client, contents: list, models: List[str]):
                 contents=contents,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    response_schema=DailyShortsPlan,
+                    response_schema=DailyShortsBundle,
                 ),
             )
-            print(f"통합 분석 성공 모델: {model_name}")
+            print(f"분석 성공 모델: {model_name}")
             return response
         except ModelCallTimeout as e:
             last_error = TimeoutError(str(e))
-            print(f"{model_name} 응답 지연({CALL_TIMEOUT_SEC}초 초과) → 다음 모델로 즉시 전환합니다.")
         except Exception as e:
             last_error = e
-            print(f"{model_name} 호출 오류({type(e).__name__}: {e}) → 다음 모델로 전환합니다.")
         finally:
             if use_alarm:
                 signal.alarm(0)
-
     raise last_error or RuntimeError("사용 가능한 Gemini 모델이 없습니다.")
 
 
-# --- 5. 리포트 포맷 변환 (드라이브용 Markdown / 텔레그램용 텍스트) ---
-def format_markdown(today_str: str, video_names: List[str], plan: DailyShortsPlan) -> str:
-    lines = [
-        f"# 🎬 {today_str} 오늘의 통합 쇼츠 기획안",
-        "",
-        f"## 📂 분석에 포함된 영상 ({len(video_names)}개)",
-    ]
-    for idx, name in enumerate(video_names, 1):
-        lines.append(f"{idx}. `{name}`")
+def format_markdown(today_str: str, bundle: DailyShortsBundle) -> str:
+    lines = [f"# 🎬 {today_str} 주제별 쇼츠 기획안 모음 (총 {len(bundle.plans)}개 주제)", ""]
+    for p in bundle.plans:
+        lines += [
+            f"## 📌 [기획안 {p.plan_id}] {p.theme_title}",
+            f"- **묶음 기준:** {p.grouping_reason}",
+            f"- **포함 영상:** {', '.join(f'`{v}`' for v in p.source_videos)}",
+            f"- **내용 요약:** {p.video_summary}",
+            "",
+            f"### 💡 컨셉 A: 하이라이트형 ({p.concept_a_info.estimated_duration_sec}초)",
+            f"- **상단 고정 제목:** {p.concept_a_info.top_title}",
+            f"- **유튜브 추천 제목:** {p.concept_a_info.recommended_title}",
+            f"- **BGM 스타일:** `{p.concept_a_info.bgm_style}`",
+            "- **컷 구성:**",
+        ]
+        for idx, c in enumerate(p.concept_a_info.cuts, 1):
+            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) — {c.description}")
 
-    lines += [
-        "",
-        "## 📌 오늘의 영상 종합 요약",
-        plan.video_summary,
-        "",
-        "---",
-        "## 💡 컨셉 A: 정보 / 핵심 요약형",
-        f"- **3초 후킹:** {plan.concept_a_info.hook_3sec}",
-        f"- **추천 제목:** {plan.concept_a_info.recommended_title}",
-        f"- **예상 길이:** {plan.concept_a_info.estimated_duration_sec}초",
-        "- **주요 컷 편집 순서:**",
-    ]
-    for idx, c in enumerate(plan.concept_a_info.cuts, 1):
-        lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start} ~ {c.end}`): {c.description}")
-
-    lines += [
-        "",
-        "---",
-        "## 🌿 컨셉 B: 감성 / 브이로그형",
-        f"- **추천 BGM:** {plan.concept_b_vlog.bgm_mood}",
-        f"- **자막 톤:** {plan.concept_b_vlog.subtitle_tone}",
-        "- **주요 컷 편집 순서:**",
-    ]
-    for idx, c in enumerate(plan.concept_b_vlog.cuts, 1):
-        lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start} ~ {c.end}`): {c.description}")
-
-    return "\n".join(lines)
-
-
-def format_telegram_text(
-    today_str: str,
-    video_names: List[str],
-    plan: DailyShortsPlan,
-    report_file_id: Optional[str] = None,
-) -> str:
-    lines = [
-        f"🎬 [{today_str}] 오늘의 통합 쇼츠 기획안",
-        f"📂 포함 영상 ({len(video_names)}개): {', '.join(video_names)}",
-        "",
-        "📌 영상 종합 요약",
-        plan.video_summary,
-        "",
-        "━━━━━━━━━━━━━━",
-        "💡 컨셉 A: 정보 / 핵심 요약형",
-        f"• 3초 후킹: {plan.concept_a_info.hook_3sec}",
-        f"• 추천 제목: {plan.concept_a_info.recommended_title}",
-        f"• 예상 길이: {plan.concept_a_info.estimated_duration_sec}초",
-        "• 편집 순서:",
-    ]
-    for idx, c in enumerate(plan.concept_a_info.cuts, 1):
-        lines.append(f"  {idx}. {c.source_video} ({c.start}~{c.end}) - {c.description}")
-
-    lines += [
-        "",
-        "━━━━━━━━━━━━━━",
-        "🌿 컨셉 B: 감성 / 브이로그형",
-        f"• 추천 BGM: {plan.concept_b_vlog.bgm_mood}",
-        f"• 자막 톤: {plan.concept_b_vlog.subtitle_tone}",
-        "• 편집 순서:",
-    ]
-    for idx, c in enumerate(plan.concept_b_vlog.cuts, 1):
-        lines.append(f"  {idx}. {c.source_video} ({c.start}~{c.end}) - {c.description}")
-
-    if report_file_id:
         lines += [
             "",
-            f"🔗 드라이브 원본 리포트: https://drive.google.com/file/d/{report_file_id}/view",
+            "### 🌿 컨셉 B: 감성 / 브이로그형",
+            f"- **상단 고정 제목:** {p.concept_b_vlog.top_title}",
+            f"- **BGM 스타일:** `{p.concept_b_vlog.bgm_style}` ({p.concept_b_vlog.bgm_mood})",
+            "- **컷 구성:**",
         ]
-
+        for idx, c in enumerate(p.concept_b_vlog.cuts, 1):
+            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) — {c.description}")
+        lines += ["", "---", ""]
     return "\n".join(lines)
 
 
-# --- 6. 메인 실행 ---
 def main():
     sys.stdout.reconfigure(line_buffering=True)
-
     folder_id = os.environ["GDRIVE_FOLDER_ID"].strip()
     drive = get_drive_service()
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
 
-    videos = list_today_videos(drive, folder_id)
+    ledger_file = find_file_by_name(drive, folder_id, LEDGER_FILENAME)
+    ledger_data = read_json_file(drive, ledger_file["id"]) if ledger_file else {}
+    processed_ids = set(ledger_data.get("processed_video_ids", []))
+
+    videos = list_recent_unprocessed_videos(drive, folder_id, processed_ids)
     if not videos:
-        print("오늘(한국 시간 기준) 새로 올라온 영상이 없습니다.")
+        print("새로 분석할 미처리 영상이 없습니다.")
         return
 
     now_kst = datetime.now(KST)
     today_str = now_kst.strftime("%Y%m%d")
-    current_video_names = [v["name"] for v in videos]
-
-    existing_plans = get_today_plan_files(drive, folder_id, today_str)
-    if existing_plans:
-        latest_plan = read_json_file(drive, existing_plans[0]["id"])
-        prev_videos = set(latest_plan.get("source_videos", []))
-        if set(current_video_names).issubset(prev_videos):
-            print(
-                f"오늘 영상 {len(current_video_names)}개는 이미 통합 기획안"
-                f"({existing_plans[0]['name']})에 반영되어 있어 건너뜁니다."
-            )
-            return
-
     candidate_models = get_candidate_models(client, PRIMARY_MODEL)
-    print(f"사용 예정 모델 순서: {candidate_models}")
-    print(f"통합 분석 대상 영상 ({len(videos)}개): {current_video_names}")
 
     prompt = (
-        "너는 유튜브 쇼츠 전문 PD다. 위에 첨부된 여러 개의 영상 클립은 오늘 하루 동안 촬영된 원본들이다. "
-        "모든 영상의 화면 변화, 표정, 행동, 오디오와 대사를 종합적으로 이해한 뒤, "
-        "클립들 중 하이라이트 장면만 유기적으로 이어 붙여 완성하는 '1개의 통합 쇼츠' 편집 기획안을 "
-        "두 가지 컨셉(정보/핵심 요약형, 감성/브이로그형)으로 작성해라. "
-        "각 컷 타임스탬프에는 반드시 정확한 원본 영상 파일명(source_video)과 해당 영상 내의 시간(start, end)을 표기하고, "
-        "모든 내용은 한국어로 작성해라."
+        "너는 유튜브 쇼츠 전문 편집 PD다. 첨부된 영상 클립들을 시청하고 아래 규칙에 따라 기획안을 작성해라.\n\n"
+        "[규칙 1: 관련 영상끼리 주제별 분리 (서로 다른 날/장소/복장 혼합 절대 금지)]\n"
+        "- 촬영 장소(실내 vs 야외), 등장인물 복장(반팔 vs 긴팔 등), 활동 맥락이 일치하는 영상끼리만 묶어 독립 기획안(plan_id: '1', '2'...)으로 분리해라.\n\n"
+        "[규칙 2: 쇼츠다운 빠른 편집 호흡]\n"
+        "- 한 컷을 1.5~4초 단위로 촘촘하게 끊고, 피사체가 기둥·사람에 가려지거나 목적 없이 걷기만 하는 지루한 구간은 제외해라.\n"
+        "- 첫 컷(0~3초)은 가장 역동적인 장면으로 배치해라.\n\n"
+        "[규칙 3: 자막 & BGM]\n"
+        "- 실제 음성 자막은 렌더링 엔진이 음성 인식으로 자동 추출하므로, editorial_caption에는 대사가 없는 행동 장면에서만 쓸 짧은 상황 자막(10~16자)을 적어라.\n"
+        "- source_video는 실제 파일명만 사용하고, 시간은 'MM:SS' 형식으로 작성해라."
     )
 
-    local_paths = []
-    all_uploaded_files = []
-    ready_items = []
-
+    local_paths, all_uploaded, ready_items = [], [], []
     try:
         for v in videos:
-            print(f"다운로드 및 업로드 중: {v['name']}")
-            local_path = f"/tmp/{v['id']}_{v['name']}"
-            download_file(drive, v["id"], local_path)
-            local_paths.append(local_path)
+            raw_path = f"/tmp/raw_{v['id']}_{v['name']}"
+            proxy_path = f"/tmp/proxy_{v['id']}.mp4"
+            download_file(drive, v["id"], raw_path)
+            local_paths.extend([raw_path, proxy_path])
 
-            uploaded = client.files.upload(file=local_path)
-            all_uploaded_files.append(uploaded)
+            upload_target = make_analysis_proxy(raw_path, proxy_path)
+            print(f"경량 프록시 업로드 중: {v['name']}")
+            uploaded = client.files.upload(file=upload_target)
+            all_uploaded.append(uploaded)
 
             while uploaded.state.name == "PROCESSING":
-                time.sleep(5)
+                time.sleep(3)
                 uploaded = client.files.get(name=uploaded.name)
-
-            if uploaded.state.name == "FAILED":
-                print(f"Gemini 파일 처리 실패(제외됨): {v['name']}")
-                continue
-
-            ready_items.append((v["name"], uploaded))
+            if uploaded.state.name != "FAILED":
+                ready_items.append((v["name"], uploaded))
 
         if not ready_items:
-            print("분석 가능한 영상이 없어 종료합니다.")
             return
 
-        contents = [
-            "아래는 오늘 업로드된 원본 영상 클립 목록이다. 각 파일명과 영상을 정확히 매칭하여 통합 기획안을 작성해라."
-        ]
+        contents = ["아래 영상 클립들의 파일명과 장면을 정확히 매칭하여 주제별 쇼츠 기획안을 작성해라."]
         for name, uploaded in ready_items:
-            contents.append(f"### 원본 영상 파일명: {name}")
-            contents.append(uploaded)
+            contents.extend([f"### 원본 영상 파일명: {name}", uploaded])
         contents.append(prompt)
 
         response = generate_plan_with_fallback(client, contents, candidate_models)
-        plan = DailyShortsPlan.model_validate_json(response.text)
+        bundle = DailyShortsBundle.model_validate_json(response.text)
+        for idx, p in enumerate(bundle.plans, 1):
+            p.plan_id = str(idx)
 
-        analyzed_names = [name for name, _ in ready_items]
-        plan.source_videos = analyzed_names
-
-        file_prefix = (
-            f"{today_str}_{now_kst.strftime('%H%M')}_daily_shorts"
-            if existing_plans
-            else f"{today_str}_daily_shorts"
+        file_prefix = f"{today_str}_{now_kst.strftime('%H%M')}_daily_shorts"
+        upload_text_via_webhook(
+            folder_id, f"{file_prefix}_plan.json", bundle.model_dump_json(indent=2), "application/json"
+        )
+        upload_text_via_webhook(
+            folder_id, f"{file_prefix}_report.md", format_markdown(today_str, bundle), "text/markdown"
         )
 
-        upload_text_file(
-            folder_id,
-            f"{file_prefix}_plan.json",
-            plan.model_dump_json(indent=2),
-            "application/json",
+        processed_ids.update(v["id"] for v in videos)
+        updated_ledger = json.dumps({"processed_video_ids": list(processed_ids)[-500:]}, indent=2)
+        upload_text_via_webhook(
+            folder_id, LEDGER_FILENAME, updated_ledger, "application/json",
+            existing_file_id=ledger_file["id"] if ledger_file else ""
         )
-        report_file_id = upload_text_file(
-            folder_id,
-            f"{file_prefix}_report.md",
-            format_markdown(today_str, analyzed_names, plan),
-            "text/markdown",
-        )
-        print(f"통합 기획안 드라이브 저장 완료: {file_prefix}_report.md ({len(analyzed_names)}개 영상 통합)")
-
-        telegram_text = format_telegram_text(
-            today_str, analyzed_names, plan, report_file_id
-        )
-        send_telegram_message(telegram_text)
+        print(f"드라이브 기획안 저장 완료 ({len(bundle.plans)}개 주제)")
     finally:
-        for uploaded in all_uploaded_files:
+        for u in all_uploaded:
             try:
-                client.files.delete(name=uploaded.name)
+                client.files.delete(name=u.name)
             except Exception:
                 pass
-        for path in local_paths:
-            if os.path.exists(path):
-                os.remove(path)
+        for p in local_paths:
+            if os.path.exists(p):
+                os.remove(p)
 
 
 if __name__ == "__main__":
