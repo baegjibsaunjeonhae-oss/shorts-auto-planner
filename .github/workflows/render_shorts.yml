@@ -33,6 +33,12 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
+      - name: Cache auto-selected BGM tracks
+        uses: actions/cache@v4
+        with:
+          path: /tmp/bgm_cache
+          key: auto-bgm-cache-v1
+
       - name: Install FFmpeg, Korean fonts, and Python packages
         run: |
           sudo apt-get update
