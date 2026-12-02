@@ -2,5 +2,3 @@ google-genai
 google-api-python-client
 google-auth
 pydantic
-opencv-python-headless
-faster-whisper
