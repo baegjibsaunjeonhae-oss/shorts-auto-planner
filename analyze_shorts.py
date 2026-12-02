@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ CALL_TIMEOUT_SEC = 180
 LEDGER_FILENAME = "_processed_videos.json"
 
 BgmStyleType = Literal["cute", "upbeat", "calm", "emotional", "groovy"]
+StickerColorType = Literal["blue", "red", "orange", "green"]
 
 
 class ModelCallTimeout(BaseException):
@@ -36,37 +38,61 @@ class CutTimestamp(BaseModel):
     source_video: str = Field(description="원본 영상 파일명 (예: 20261202_105928.mp4)")
     start: str = Field(description="시작 시간 (MM:SS 형식)")
     end: str = Field(description="종료 시간 (MM:SS 형식)")
+    speaker: str = Field(
+        default="",
+        description="대화 컷일 때 화자 이름 ('재윤', '아빠', '엄마'). 해설/상황 묘사 컷이면 빈 문자열 ''"
+    )
     subtitle: str = Field(
-        description="소소일기 감성의 담백하고 다정한 한 줄 한글 자막 또는 실제 대화 (10~18자 이내, 느낌표 남발 금지)"
+        description="하단 메인 자막 1줄 (실제 대사 또는 임팩트 있는 짧은 문구, 8~18자)"
+    )
+    sub_caption: str = Field(
+        default="",
+        description="메인 자막 바로 아래 괄호 안에 들어갈 재치 있는 해설·반응·엔딩 댓글 유도 문구 (예: '온몸으로 태풍 바람 설명 중 ★', '댓글로 응원 남겨 주세요 ♥'). 불필요하면 빈 문자열 ''"
+    )
+    highlight: bool = Field(
+        default=False,
+        description="오프닝, 클라이맥스, 감탄사, 엔딩 컷이면 true (노란 글씨 + 양옆 별 강조)"
+    )
+    sticker: str = Field(
+        default="",
+        description="좌/우 상단에 띄울 짧은 상황 캡슐 스티커 (2~8자, 예: '바람 연기 ★', '운행 통제! ㅋㅋ', '열정 100% ★'). 장면 전환 시 배치하고 불필요하면 빈 문자열 ''"
+    )
+    sticker_color: StickerColorType = Field(
+        default="blue",
+        description="스티커 배경색: 'blue', 'red', 'orange', 'green'"
     )
     description: str = Field(description="장면 설명 및 편집 포인트")
 
 
 class ConceptA(BaseModel):
-    top_title: str = Field(description="소소일기 감성의 담백한 상단 일기 타이틀 (12~20자 한글)")
-    hook_3sec: str = Field(description="상단 소제목 태그 문구 (12자 이내, 예: 오늘의 작은 기록)")
-    recommended_title: str = Field(description="유튜브 업로드용 제목")
+    top_title: str = Field(description="상단 고정 메인 제목 (10~18자 한글, 예: '6살에 시제 가서 장학금 타 옴!')")
+    hook_3sec: str = Field(description="오프닝 3초 후킹 스티커/요약 문구 (10자 이내)")
+    recommended_title: str = Field(description="유튜브 업로드용 짧은 제목")
     bgm_style: BgmStyleType = Field(description="'cute', 'upbeat', 'groovy', 'calm', 'emotional'")
     estimated_duration_sec: int = Field(description="예상 최종 길이(초)")
-    cuts: List[CutTimestamp] = Field(description="1.5~4초 단위 빠른 호흡의 하이라이트 컷")
+    cuts: List[CutTimestamp] = Field(description="1.5~4초 단위 리듬감 있는 쇼츠 컷 목록")
 
 
 class ConceptB(BaseModel):
-    top_title: str = Field(description="소소일기 감성의 잔잔한 상단 일기 타이틀 (12~20자 한글)")
+    top_title: str = Field(description="상단 고정 감성 일기 제목 (10~18자 한글)")
     bgm_mood: str = Field(description="어울리는 BGM 분위기 설명")
     bgm_style: BgmStyleType = Field(description="'calm', 'emotional', 또는 'cute'")
-    subtitle_tone: str = Field(description="상단 소제목 태그 키워드 (12자 이내)")
-    cuts: List[CutTimestamp] = Field(description="자연스럽게 이어지는 감성 스토리 컷")
+    subtitle_tone: str = Field(description="짧은 테마 키워드 (10자 이내)")
+    cuts: List[CutTimestamp] = Field(description="자연스럽게 이어지는 일상 스토리 컷 목록")
 
 
 class ShortsThemePlan(BaseModel):
     plan_id: str = Field(description="기획안 번호 ('1', '2', '3'...)")
     theme_title: str = Field(description="주제 묶음 제목")
+    category_tag: str = Field(
+        default="오늘의 일상",
+        description="최근 촬영 영상이면 '오늘의 일상', 이전 연도 등 과거 추억 영상이면 '추억일기 · 과거'"
+    )
     grouping_reason: str = Field(description="같은 쇼츠로 묶은 이유 (장소·복장·상황 일치 근거)")
     source_videos: List[str] = Field(description="이 기획안에 포함된 원본 영상 파일명 목록")
     video_summary: str = Field(description="해당 주제 클립 요약")
-    concept_a_info: ConceptA = Field(description="컨셉 A: 경쾌한 일상 하이라이트형")
-    concept_b_vlog: ConceptB = Field(description="컨셉 B: 잔잔한 감성 일기형")
+    concept_a_info: ConceptA = Field(description="컨셉 A: 발랄한 소소일기 하이라이트형")
+    concept_b_vlog: ConceptB = Field(description="컨셉 B: 따뜻한 소소일기 브이로그형")
 
 
 class DailyShortsBundle(BaseModel):
@@ -236,33 +262,51 @@ def generate_plan_with_fallback(client, contents: list, models: List[str]):
     raise last_error or RuntimeError("사용 가능한 Gemini 모델이 없습니다.")
 
 
+def infer_category_tag(source_videos: List[str], now_kst: datetime) -> str:
+    for name in source_videos:
+        m = re.search(r"(20\d{2})(\d{2})(\d{2})", name)
+        if m:
+            try:
+                vid_dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=KST)
+                if (now_kst - vid_dt).days > 60:
+                    return "추억일기 · 과거"
+            except ValueError:
+                pass
+    return "오늘의 일상"
+
+
 def format_markdown(today_str: str, bundle: DailyShortsBundle) -> str:
-    lines = [f"# 🎬 {today_str} 주제별 쇼츠 기획안 모음 (총 {len(bundle.plans)}개 주제)", ""]
+    lines = [f"# 🎬 {today_str} 소소일기 쇼츠 기획안 모음 (총 {len(bundle.plans)}개 주제)", ""]
     for p in bundle.plans:
         lines += [
-            f"## 📌 [기획안 {p.plan_id}] {p.theme_title}",
+            f"## 📌 [기획안 {p.plan_id}] {p.theme_title} (`{p.category_tag}`)",
             f"- **묶음 기준:** {p.grouping_reason}",
             f"- **포함 영상:** {', '.join(f'`{v}`' for v in p.source_videos)}",
             f"- **내용 요약:** {p.video_summary}",
             "",
-            f"### 💡 컨셉 A: 경쾌한 일상 하이라이트 ({p.concept_a_info.estimated_duration_sec}초)",
-            f"- **상단 일기 제목:** {p.concept_a_info.top_title}",
+            f"### 💡 컨셉 A: 소소일기 하이라이트형 ({p.concept_a_info.estimated_duration_sec}초)",
+            f"- **상단 고정 제목:** ✦ {p.concept_a_info.top_title} ✦",
             f"- **유튜브 추천 제목:** {p.concept_a_info.recommended_title}",
             f"- **BGM 스타일:** `{p.concept_a_info.bgm_style}`",
             "- **컷 구성:**",
         ]
         for idx, c in enumerate(p.concept_a_info.cuts, 1):
-            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) [{c.subtitle}] — {c.description}")
+            spk = f"[{c.speaker}] " if c.speaker else ""
+            sub_cap = f" ({c.sub_caption})" if c.sub_caption else ""
+            stk = f" [스티커: {c.sticker}]" if c.sticker else ""
+            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) {spk}**{c.subtitle}**{sub_cap}{stk}")
 
         lines += [
             "",
-            "### 🌿 컨셉 B: 잔잔한 감성 일기형",
-            f"- **상단 일기 제목:** {p.concept_b_vlog.top_title}",
+            "### 🌿 컨셉 B: 소소일기 일상 브이로그형",
+            f"- **상단 고정 제목:** ✦ {p.concept_b_vlog.top_title} ✦",
             f"- **BGM 스타일:** `{p.concept_b_vlog.bgm_style}` ({p.concept_b_vlog.bgm_mood})",
             "- **컷 구성:**",
         ]
         for idx, c in enumerate(p.concept_b_vlog.cuts, 1):
-            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) [{c.subtitle}] — {c.description}")
+            spk = f"[{c.speaker}] " if c.speaker else ""
+            sub_cap = f" ({c.sub_caption})" if c.sub_caption else ""
+            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) {spk}**{c.subtitle}**{sub_cap}")
         lines += ["", "---", ""]
     return "\n".join(lines)
 
@@ -288,15 +332,21 @@ def main():
     candidate_models = get_candidate_models(client, PRIMARY_MODEL)
 
     prompt = (
-        "너는 감성 일상·육아 유튜브 채널 '소소일기' 스타일의 전문 편집 PD다. 첨부된 영상 클립의 화면과 오디오를 모두 듣고 아래 규칙에 따라 기획안을 작성해라.\n\n"
+        "너는 6살 아들 '재윤'과 아빠의 일상을 기록하는 유튜브 채널 '소소일기'의 전담 편집 PD다. "
+        "첨부된 영상 클립의 화면과 오디오를 모두 듣고 '소소일기' 채널 고유의 스타일로 기획안을 작성해라.\n\n"
         "[규칙 1: 관련 영상끼리 주제별 분리 (서로 다른 날/장소/복장 혼합 절대 금지)]\n"
-        "- 촬영 장소(실내 vs 야외), 등장인물 복장(반팔 vs 긴팔 등), 활동 맥락이 일치하는 영상끼리만 묶어 독립 기획안(plan_id: '1', '2'...)으로 분리해라.\n\n"
-        "[규칙 2: 쇼츠다운 빠른 편집 호흡]\n"
-        "- 한 컷을 1.5~4초 단위로 촘촘하게 끊고, 피사체가 기둥·사람에 가려지거나 목적 없이 걷기만 하는 지루한 구간은 제외해라.\n"
-        "- 첫 컷(0~3초)은 가장 역동적이거나 시선을 끄는 장면으로 배치해라.\n\n"
-        "[규칙 3: 소소일기 스타일 자막 & 제목]\n"
-        "- 자극적인 예능 자막(느낌표 남발, '대박', '1인자 등장' 등)을 피하고, 담백하고 다정한 일기체·구어체로 작성해라.\n"
-        "- subtitle: 실제 한국어 대사가 들리면 자연스럽게 옮겨 적고, 대사가 없으면 장면을 따뜻하게 기록하는 한 줄 자막(10~18자)을 적어라.\n"
+        "- 촬영 장소(실내 vs 야외), 등장인물 복장, 활동 맥락이 일치하는 영상끼리만 묶어 독립 기획안(plan_id: '1', '2'...)으로 분리해라.\n"
+        "- 파일명 날짜가 2개월 이상 전이면 category_tag를 '추억일기 · 과거', 최근이면 '오늘의 일상'으로 설정해라.\n\n"
+        "[규칙 2: 소소일기 스타일 자막 3단 구성]\n"
+        "- top_title: 한눈에 궁금증을 유발하는 발랄하고 귀여운 상단 고정 제목 (예: '온몸으로 태풍 산산 설명하는 아기', '등번호 100번 폭풍 드리블').\n"
+        "- speaker: 실제 대사가 나오는 컷에는 '재윤' 또는 '아빠'(필요시 '엄마')를 기재하고, 상황 해설 컷에는 빈 문자열 ''로 비워라.\n"
+        "- subtitle: 실제 대사나 장면을 살리는 경쾌한 메인 자막 1줄 (8~18자, 'ㅋㅋ', '~!', '?!' 자연스럽게 활용).\n"
+        "- sub_caption: 메인 자막 아래 괄호에 들어갈 센스 있는 해설·아빠 시점 리액션 (예: '온몸으로 태풍 바람 설명 중 ★', '표정만 보면 프로 선수 ㅋㅋ'). "
+        "특히 마지막 컷의 sub_caption은 '댓글로 응원 남겨 주세요 ♥' 같은 자연스러운 소통 멘트로 마무리해라.\n"
+        "- highlight: 오프닝 컷, 핵심 하이라이트/감탄 컷, 엔딩 컷은 true로 설정해라 (노란 강조 자막 적용).\n"
+        "- sticker: 장면 포인트가 살아나는 컷에 짧은 캡슐 스티커 텍스트(2~7자, 예: '바람 연기 ★', '열정 100% ★', '운행 통제! ㅋㅋ')와 sticker_color('blue'/'red'/'orange'/'green')를 지정해라.\n\n"
+        "[규칙 3: 편집 호흡 및 정확성]\n"
+        "- 한 컷을 1.5~4초 단위로 리듬감 있게 끊고, 지루한 빈 구간은 제외해라.\n"
         "- source_video는 실제 파일명만 사용하고, 시간은 'MM:SS' 형식으로 작성해라."
     )
 
@@ -322,7 +372,7 @@ def main():
         if not ready_items:
             return
 
-        contents = ["아래 영상 클립들의 파일명과 장면을 정확히 매칭하여 주제별 쇼츠 기획안을 작성해라."]
+        contents = ["아래 영상 클립들의 파일명과 장면을 정확히 매칭하여 소소일기 스타일 쇼츠 기획안을 작성해라."]
         for name, uploaded in ready_items:
             contents.extend([f"### 원본 영상 파일명: {name}", uploaded])
         contents.append(prompt)
@@ -331,6 +381,7 @@ def main():
         bundle = DailyShortsBundle.model_validate_json(response.text)
         for idx, p in enumerate(bundle.plans, 1):
             p.plan_id = str(idx)
+            p.category_tag = infer_category_tag(p.source_videos, now_kst)
 
         file_prefix = f"{today_str}_{now_kst.strftime('%H%M')}_daily_shorts"
         upload_text_via_webhook(
@@ -346,7 +397,7 @@ def main():
             root_folder_id, LEDGER_FILENAME, updated_ledger, "application/json",
             existing_file_id=ledger_file["id"] if ledger_file else ""
         )
-        print(f"output 폴더에 기획안 저장 완료 ({len(bundle.plans)}개 주제)")
+        print(f"output 폴더에 소소일기 기획안 저장 완료 ({len(bundle.plans)}개 주제)")
     finally:
         for u in all_uploaded:
             try:
