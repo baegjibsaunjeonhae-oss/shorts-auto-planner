@@ -31,14 +31,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Cache Whisper models and CC0 BGM tracks
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/huggingface
-            /tmp/bgm_cache
-          key: shorts-engine-assets-v1
+          cache: 'pip'
 
       - name: Install FFmpeg, Korean fonts, and Python packages
         run: |
@@ -51,6 +44,8 @@ jobs:
         env:
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
           GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON }}
+          APPS_SCRIPT_WEBHOOK_URL: ${{ secrets.APPS_SCRIPT_WEBHOOK_URL }}
+          APPS_SCRIPT_WEBHOOK_TOKEN: ${{ secrets.APPS_SCRIPT_WEBHOOK_TOKEN }}
           PLAN_ID: ${{ github.event.inputs.plan_id }}
           SELECTED_CONCEPT: ${{ github.event.inputs.concept }}
           PLAN_FILE_ID: ${{ github.event.inputs.plan_file_id }}
