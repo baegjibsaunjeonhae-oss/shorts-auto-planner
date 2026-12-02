@@ -12,14 +12,39 @@ import traceback
 import urllib.parse
 import urllib.request
 import wave
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
+from PIL import Image, ImageDraw, ImageFont
 
-TRANSITION_SEC = 0.25
+# =====================================================================
+# [간편 디자인 미세 조정] 아래 숫자만 수정해도 레이아웃이 바로 바뀝니다.
+# =====================================================================
+STYLE_CONFIG = {
+    "CHANNEL_NAME": "소소일기",
+    "PILL_Y": 84,                 # 상단 듀얼 배지 높이 (작을수록 위)
+    "PILL_FONT_SIZE": 27,         # 상단 배지 글자 크기
+    "TITLE_Y": 162,               # 상단 고정 제목 높이
+    "TITLE_FONT_SIZE": 52,        # 상단 제목 글자 크기 (17자 초과 시 자동 축소)
+    "STICKER_FONT_SIZE": 31,      # 상황 캡슐 스티커 글자 크기
+    "STICKER_Y_RIGHT": 375,       # 오른쪽 스티커 높이
+    "STICKER_Y_LEFT": 420,        # 왼쪽 스티커 높이
+    "SUBTITLE_Y": 1430,           # 하단 메인 자막 높이 (클수록 아래)
+    "SUBTITLE_FONT_SIZE": 52,     # 하단 메인 자막 글자 크기
+    "SUB_CAPTION_FONT_SIZE": 34,  # 괄호 보조 리액션 글자 크기
+    "SPEAKER_FONT_SIZE": 25,      # 화자 알약 배지 글자 크기
+    "BGM_VOLUME_A": "0.22",       # 컨셉 A 배경음악 볼륨 (0.15~0.35 권장)
+    "BGM_VOLUME_B": "0.28",       # 컨셉 B 배경음악 볼륨
+    "TRANSITION_SEC": 0.20,       # 컷 전환 페이드 길이(초)
+}
+# =====================================================================
+
+KST = timezone(timedelta(hours=9))
 BGM_CACHE_DIR = "/tmp/bgm_cache"
+VIDEO_W, VIDEO_H = 1080, 1920
 
 
 def get_drive_service():
@@ -267,40 +292,51 @@ def fetch_and_prepare_auto_bgm(style: str, total_dur: float, temp_files: List[st
     return fallback_wav
 
 
-# --- 소소일기 감성 한글 폰트 및 여백 줄바꿈 ---
-def find_korean_font() -> str:
-    for path in (
-        "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumBarunpenB.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumSquareRoundR.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
-    ):
+# --- 소소일기 채널 1:1 비주얼 오버레이 (Pillow RGBA 렌더링) ---
+def find_font_path(bold: bool = True) -> str:
+    candidates = (
+        [
+            "/usr/share/fonts/truetype/nanum/NanumSquareRoundEB.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothicExtraBold.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        ]
+        if bold
+        else [
+            "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumSquareRoundR.ttf",
+        ]
+    )
+    for path in candidates:
         if os.path.exists(path):
             return path
-    return "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    return "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 
-def sanitize_for_font(text: str) -> str:
+def clean_text_for_soso(text: str) -> str:
+    s = str(text or "")
+    s = s.replace("✨", "").replace("✦", "").replace("⭐", "★").replace("💛", "♥").replace("❤️", "♥").replace("🤍", "♥")
     cleaned = re.sub(
-        r"[^\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318Fa-zA-Z0-9\s.,!?~·:;()\[\]\"'\-+/%&]",
+        r"[^\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318Fa-zA-Z0-9\s.,!?~·:;()\[\]\"'\-+/%&★♥]",
         "",
-        str(text),
+        s,
     )
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def wrap_korean_text(text: str, max_units: int = 24, max_lines: int = 2) -> str:
-    clean = sanitize_for_font(text)
+def wrap_lines(text: str, max_units: int = 24, max_lines: int = 2) -> List[str]:
+    clean = clean_text_for_soso(text)
     if not clean:
-        return ""
+        return []
     words = clean.split(" ")
     lines, cur_line, cur_units = [], "", 0
 
-    def char_units(ch: str) -> int:
+    def u_len(ch: str) -> int:
         return 2 if ord(ch) > 127 else 1
 
     for word in words:
-        w_units = sum(char_units(c) for c in word)
+        w_units = sum(u_len(c) for c in word)
         sp = 1 if cur_line else 0
         if cur_units + sp + w_units <= max_units:
             cur_line = f"{cur_line} {word}".strip()
@@ -314,11 +350,234 @@ def wrap_korean_text(text: str, max_units: int = 24, max_lines: int = 2) -> str:
 
     if cur_line and len(lines) < max_lines:
         lines.append(cur_line)
-    return "\n".join(lines[:max_lines])
+    return lines[:max_lines]
 
 
-def escape_ffmpeg_path(path: str) -> str:
-    return path.replace("\\", "/").replace(":", "\\:")
+def draw_sparkle(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, fill=(255, 224, 102, 255)):
+    inner = r * 0.28
+    pts = [
+        (cx, cy - r),
+        (cx + inner, cy - inner),
+        (cx + r, cy),
+        (cx + inner, cy + inner),
+        (cx, cy + r),
+        (cx - inner, cy + inner),
+        (cx - r, cy),
+        (cx - inner, cy - inner),
+    ]
+    shadow_pts = [(x, y + 2) for x, y in pts]
+    draw.polygon(shadow_pts, fill=(15, 15, 15, 200))
+    draw.polygon(pts, fill=fill, outline=(30, 25, 20, 220))
+
+
+def measure_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, sw: int = 0) -> Tuple[int, int, int, int]:
+    bbox = draw.textbbox((0, 0), text, font=font, stroke_width=sw)
+    return bbox[2] - bbox[0], bbox[3] - bbox[1], bbox[0], bbox[1]
+
+
+def draw_pill(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    bg_rgba: Tuple[int, int, int, int],
+    fg_rgba: Tuple[int, int, int, int],
+    px: int = 22,
+    py: int = 11,
+    border_rgba: Optional[Tuple[int, int, int, int]] = None,
+    dot_rgba: Optional[Tuple[int, int, int, int]] = None,
+) -> Tuple[int, int]:
+    tw, th, bx, by = measure_text(draw, text, font, 0)
+    dot_space = 22 if dot_rgba else 0
+    pw = tw + px * 2 + dot_space
+    ph = th + py * 2
+    radius = ph // 2
+
+    draw.rounded_rectangle([x, y + 4, x + pw, y + ph + 4], radius=radius, fill=(0, 0, 0, 90))
+    draw.rounded_rectangle(
+        [x, y, x + pw, y + ph],
+        radius=radius,
+        fill=bg_rgba,
+        outline=border_rgba,
+        width=3 if border_rgba else 0,
+    )
+
+    tx = x + px + dot_space
+    ty = y + (ph - th) // 2 - by
+    if dot_rgba:
+        dr = 6
+        dcx = x + px + dr
+        dcy = y + ph // 2
+        draw.ellipse([dcx - dr, dcy - dr, dcx + dr, dcy + dr], fill=dot_rgba)
+
+    draw.text((tx, ty), text, font=font, fill=fg_rgba)
+    return pw, ph
+
+
+def draw_outlined_centered_lines(
+    draw: ImageDraw.ImageDraw,
+    lines: List[str],
+    center_x: int,
+    start_y: int,
+    font: ImageFont.FreeTypeFont,
+    fill_rgba: Tuple[int, int, int, int],
+    stroke_w: int = 6,
+    line_gap: int = 14,
+    sparkles: bool = False,
+) -> int:
+    cur_y = start_y
+    for idx, line in enumerate(lines):
+        tw, th, bx, by = measure_text(draw, line, font, stroke_w)
+        tx = int(center_x - tw / 2)
+        draw.text((tx - bx, cur_y - by + 4), line, font=font, fill=(0, 0, 0, 145), stroke_width=stroke_w, stroke_fill=(0, 0, 0, 145))
+        draw.text((tx - bx, cur_y - by), line, font=font, fill=fill_rgba, stroke_width=stroke_w, stroke_fill=(18, 18, 18, 245))
+
+        if sparkles and idx == 0:
+            sp_y = cur_y + th / 2
+            draw_sparkle(draw, tx - 26, sp_y, 16)
+            draw_sparkle(draw, tx + tw + 26, sp_y, 16)
+
+        cur_y += th + line_gap
+    return cur_y
+
+
+def create_soso_header_png(top_title: str, category_tag: str, dest_path: str):
+    img = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+
+    grad = Image.new("RGBA", (1, VIDEO_H), (0, 0, 0, 0))
+    px_map = grad.load()
+    for y in range(0, 420):
+        alpha = int(155 * ((1.0 - y / 420.0) ** 1.4))
+        px_map[0, y] = (0, 0, 0, alpha)
+    for y in range(1260, VIDEO_H):
+        t = (y - 1260) / float(VIDEO_H - 1260)
+        alpha = int(165 * (t ** 1.3))
+        px_map[0, y] = (0, 0, 0, alpha)
+    img.alpha_composite(grad.resize((VIDEO_W, VIDEO_H)))
+
+    draw = ImageDraw.Draw(img)
+    font_pill = ImageFont.truetype(find_font_path(bold=True), STYLE_CONFIG["PILL_FONT_SIZE"])
+    is_past = "추억" in category_tag or "과거" in category_tag
+
+    left_text = STYLE_CONFIG["CHANNEL_NAME"]
+    right_text = clean_text_for_soso(category_tag) or "오늘의 일상"
+
+    lw, _, _, _ = measure_text(draw, left_text, font_pill)
+    rw, _, _, _ = measure_text(draw, right_text, font_pill)
+    left_pw = lw + 22 * 2 + 22
+    right_pw = rw + 22 * 2 + 22
+    gap = 16
+    start_x = (VIDEO_W - (left_pw + gap + right_pw)) // 2
+    pill_y = STYLE_CONFIG["PILL_Y"]
+
+    draw_pill(
+        draw, start_x, pill_y, left_text, font_pill,
+        bg_rgba=(247, 203, 72, 245), fg_rgba=(35, 28, 22, 255),
+        px=22, py=11, border_rgba=(255, 255, 255, 210), dot_rgba=(65, 48, 30, 220),
+    )
+
+    if is_past:
+        r_bg, r_fg, r_dot = (92, 68, 56, 240), (255, 248, 236, 255), (247, 203, 72, 240)
+    else:
+        r_bg, r_fg, r_dot = (34, 166, 158, 245), (255, 255, 255, 255), (255, 234, 140, 245)
+
+    draw_pill(
+        draw, start_x + left_pw + gap, pill_y, right_text, font_pill,
+        bg_rgba=r_bg, fg_rgba=r_fg,
+        px=22, py=11, border_rgba=(255, 255, 255, 200), dot_rgba=r_dot,
+    )
+
+    clean_title = clean_text_for_soso(top_title)
+    if clean_title:
+        base_title_sz = STYLE_CONFIG["TITLE_FONT_SIZE"]
+        title_size = base_title_sz if len(clean_title) <= 17 else max(38, base_title_sz - 7)
+        font_title = ImageFont.truetype(find_font_path(bold=True), title_size)
+        title_lines = wrap_lines(clean_title, max_units=30, max_lines=2)
+        draw_outlined_centered_lines(
+            draw, title_lines, VIDEO_W // 2, STYLE_CONFIG["TITLE_Y"], font_title,
+            fill_rgba=(255, 255, 255, 255), stroke_w=6, line_gap=14, sparkles=True,
+        )
+
+    img.save(dest_path, "PNG")
+
+
+def create_soso_cut_overlay_png(cut_item: dict, cut_index: int, dest_path: str):
+    img = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # 1. 좌/우 상단 플로팅 상황 스티커
+    sticker_text = clean_text_for_soso(cut_item.get("sticker", ""))
+    if sticker_text:
+        sticker_palette = {
+            "blue": (74, 158, 230, 240),
+            "red": (224, 82, 99, 240),
+            "orange": (235, 146, 44, 240),
+            "green": (58, 166, 107, 240),
+        }
+        c_key = str(cut_item.get("sticker_color", "")).lower()
+        bg_col = sticker_palette.get(c_key, list(sticker_palette.values())[cut_index % 4])
+        font_stk = ImageFont.truetype(find_font_path(bold=True), STYLE_CONFIG["STICKER_FONT_SIZE"])
+        sw, _, _, _ = measure_text(draw, sticker_text, font_stk)
+        pw = sw + 24 * 2
+        if cut_index % 2 == 0:
+            sx = VIDEO_W - pw - 68
+            sy = STYLE_CONFIG["STICKER_Y_RIGHT"]
+        else:
+            sx = 68
+            sy = STYLE_CONFIG["STICKER_Y_LEFT"]
+        draw_pill(
+            draw, sx, sy, sticker_text, font_stk,
+            bg_rgba=bg_col, fg_rgba=(255, 255, 255, 255),
+            px=24, py=12, border_rgba=(255, 255, 255, 230),
+        )
+
+    # 2. 하단 3단 자막 (화자 알약 -> 메인 자막 -> 괄호 보조 리액션)
+    speaker = clean_text_for_soso(cut_item.get("speaker", ""))
+    main_sub = clean_text_for_soso(cut_item.get("subtitle", ""))
+    sub_cap = clean_text_for_soso(cut_item.get("sub_caption", ""))
+    is_highlight = bool(cut_item.get("highlight", False))
+
+    base_y = STYLE_CONFIG["SUBTITLE_Y"]
+    if speaker:
+        spk_font = ImageFont.truetype(find_font_path(bold=True), STYLE_CONFIG["SPEAKER_FONT_SIZE"])
+        spk_w, _, _, _ = measure_text(draw, speaker, spk_font)
+        spk_pw = spk_w + 18 * 2
+        if "아빠" in speaker:
+            spk_bg = (58, 148, 220, 245)
+        elif "엄마" in speaker:
+            spk_bg = (226, 109, 138, 245)
+        else:
+            spk_bg = (238, 148, 38, 245)
+        draw_pill(
+            draw, (VIDEO_W - spk_pw) // 2, base_y - 54, speaker, spk_font,
+            bg_rgba=spk_bg, fg_rgba=(255, 255, 255, 255),
+            px=18, py=8, border_rgba=(255, 255, 255, 220),
+        )
+
+    next_y = base_y
+    if main_sub:
+        base_sub_sz = STYLE_CONFIG["SUBTITLE_FONT_SIZE"]
+        main_size = base_sub_sz if len(main_sub) <= 15 else max(38, base_sub_sz - 6)
+        font_main = ImageFont.truetype(find_font_path(bold=True), main_size)
+        main_lines = wrap_lines(main_sub, max_units=28, max_lines=2)
+        main_color = (255, 227, 105, 255) if is_highlight else (255, 255, 255, 255)
+        next_y = draw_outlined_centered_lines(
+            draw, main_lines, VIDEO_W // 2, base_y, font_main,
+            fill_rgba=main_color, stroke_w=6, line_gap=12, sparkles=is_highlight,
+        )
+
+    if sub_cap:
+        if not (sub_cap.startswith("(") and sub_cap.endswith(")")):
+            sub_cap = f"({sub_cap})"
+        font_cap = ImageFont.truetype(find_font_path(bold=False), STYLE_CONFIG["SUB_CAPTION_FONT_SIZE"])
+        cap_lines = wrap_lines(sub_cap, max_units=36, max_lines=2)
+        draw_outlined_centered_lines(
+            draw, cap_lines, VIDEO_W // 2, next_y + 4, font_cap,
+            fill_rgba=(255, 253, 244, 255), stroke_w=4, line_gap=10, sparkles=False,
+        )
+
+    img.save(dest_path, "PNG")
 
 
 def parse_timestamp(ts: str) -> float:
@@ -381,18 +640,18 @@ def cut_clip_no_crop(
     if clip_dur < 0.5:
         return None
 
-    zoom_amt = 0.04 if concept == "A" else 0.03
+    zoom_amt = 0.035 if concept == "A" else 0.025
     zoom_expr = (
         f"1+{zoom_amt:.3f}*(t/{clip_dur:.3f})"
         if clip_index % 2 == 0
         else f"1+{zoom_amt:.3f}*(1-t/{clip_dur:.3f})"
     )
-    sat = "1.08" if concept == "A" else "1.04"
+    sat = "1.08" if concept == "A" else "1.05"
 
     if src_w > src_h:
         fc = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,setsar=1,fps=30,gblur=sigma=24,eq=brightness=-0.16:saturation=0.88[bg];"
+            "crop=1080:1920,setsar=1,fps=30,gblur=sigma=24,eq=brightness=-0.16:saturation=0.90[bg];"
             f"[0:v]scale=w='trunc(1080*({zoom_expr})/2)*2':h=-2:eval=frame,"
             f"setsar=1,fps=30,eq=contrast=1.03:saturation={sat}:brightness=0.01[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]"
@@ -432,16 +691,29 @@ def cut_clip_no_crop(
     return actual_dur
 
 
+def infer_category_tag(source_videos: List[str]) -> str:
+    now_kst = datetime.now(KST)
+    for name in source_videos:
+        m = re.search(r"(20\d{2})(\d{2})(\d{2})", str(name))
+        if m:
+            try:
+                vid_dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=KST)
+                if (now_kst - vid_dt).days > 60:
+                    return "추억일기 · 과거"
+            except ValueError:
+                pass
+    return "오늘의 일상"
+
+
 def render_final_shorts(
     cut_items: List[dict],
     top_title: str,
-    badge_text: str,
+    category_tag: str,
     bgm_path: str,
     concept: str,
     final_path: str,
     temp_files: List[str],
 ):
-    font_path = escape_ffmpeg_path(find_korean_font())
     inputs = []
     for item in cut_items:
         inputs.extend(["-i", item["path"]])
@@ -449,8 +721,23 @@ def render_final_shorts(
     bgm_input_idx = len(cut_items)
     inputs.extend(["-stream_loop", "-1", "-i", bgm_path])
 
+    header_png = "/tmp/soso_header.png"
+    create_soso_header_png(top_title, category_tag, header_png)
+    temp_files.append(header_png)
+    header_idx = bgm_input_idx + 1
+    inputs.extend(["-i", header_png])
+
+    cut_png_indices = []
+    for idx, item in enumerate(cut_items):
+        ov_path = f"/tmp/soso_cut_{idx:03d}.png"
+        create_soso_cut_overlay_png(item, idx, ov_path)
+        temp_files.append(ov_path)
+        cut_png_indices.append(header_idx + 1 + idx)
+        inputs.extend(["-i", ov_path])
+
     filter_parts = []
     n = len(cut_items)
+    transition_sec = STYLE_CONFIG["TRANSITION_SEC"]
 
     if n == 1:
         v_cur, a_cur = "[0:v]", "[0:a]"
@@ -462,11 +749,11 @@ def render_final_shorts(
         cut_items[0]["t_start"] = 0.0
         cum_dur = cut_items[0]["duration"]
         cut_items[0]["t_end"] = cum_dur
-        trans_pool = ["fade", "dissolve", "smoothleft"] if concept == "A" else ["dissolve", "fade", "smoothright"]
+        trans_pool = ["fade", "dissolve"] if concept == "A" else ["dissolve", "fade"]
 
         for i in range(1, n):
             d_i = cut_items[i]["duration"]
-            t_dur = min(TRANSITION_SEC, cum_dur * 0.25, d_i * 0.25)
+            t_dur = min(transition_sec, cum_dur * 0.22, d_i * 0.22)
             offset = max(0.0, cum_dur - t_dur)
             cut_items[i - 1]["t_end"] = offset + (t_dur * 0.5)
             cut_items[i]["t_start"] = offset + (t_dur * 0.5)
@@ -480,59 +767,22 @@ def render_final_shorts(
             cut_items[i]["t_end"] = cum_dur
         total_dur = cum_dur
 
-    # --- 소소일기 감성 상단 헤더 (따뜻한 아이보리 소제목 태그 + 여백 있는 순백색 일기 타이틀) ---
-    wrapped_badge = wrap_korean_text(badge_text, max_units=24, max_lines=1)
-    wrapped_title = wrap_korean_text(top_title, max_units=26, max_lines=2)
+    filter_parts.append(f"{v_cur}[{header_idx}:v]overlay=0:0:eof_action=repeat[v_hdr]")
+    v_cur = "[v_hdr]"
 
-    if wrapped_badge:
-        badge_file = "/tmp/top_badge.txt"
-        with open(badge_file, "w", encoding="utf-8") as f:
-            f.write(wrapped_badge)
-        temp_files.append(badge_file)
-        filter_parts.append(
-            f"{v_cur}drawtext=fontfile='{font_path}':textfile='{escape_ffmpeg_path(badge_file)}':"
-            f"fontcolor=#3D352E:fontsize=27:x=(w-text_w)/2:y=135:"
-            f"box=1:boxcolor=#FFFDF7@0.88:boxborderw=10[v_badge]"
-        )
-        v_cur = "[v_badge]"
-
-    if wrapped_title:
-        title_file = "/tmp/top_title.txt"
-        with open(title_file, "w", encoding="utf-8") as f:
-            f.write(wrapped_title)
-        temp_files.append(title_file)
-        filter_parts.append(
-            f"{v_cur}drawtext=fontfile='{font_path}':textfile='{escape_ffmpeg_path(title_file)}':"
-            f"fontcolor=#FFFFFF:fontsize=44:line_spacing=14:x=(w-text_w)/2:y=198:"
-            f"borderw=2:bordercolor=#2C2623@0.68:shadowx=1:shadowy=2:shadowcolor=black@0.48[v_title]"
-        )
-        v_cur = "[v_title]"
-
-    # --- 소소일기 감성 하단 자막 (검은 사각 박스 제거 · 담백한 크림화이트 · 여백 있는 38pt) ---
     for idx, item in enumerate(cut_items):
-        wrapped = wrap_korean_text(item.get("subtitle", ""), max_units=26, max_lines=2)
-        if not wrapped:
-            continue
-        sub_file = f"/tmp/sub_{idx:03d}.txt"
-        with open(sub_file, "w", encoding="utf-8") as f:
-            f.write(wrapped)
-        temp_files.append(sub_file)
-
-        t0 = max(0.0, item["t_start"] + 0.08)
-        t1 = max(t0 + 0.25, item["t_end"] - 0.08)
-        v_next = f"[vsub{idx}]"
+        t0 = max(0.0, item["t_start"] + 0.05)
+        t1 = max(t0 + 0.25, item["t_end"] - 0.05)
+        ov_idx = cut_png_indices[idx]
+        v_next = f"[vov{idx}]"
         filter_parts.append(
-            f"{v_cur}drawtext=fontfile='{font_path}':textfile='{escape_ffmpeg_path(sub_file)}':"
-            f"fontcolor=#FFFDF9:fontsize=38:line_spacing=12:x=(w-text_w)/2:y=1480:"
-            f"borderw=2:bordercolor=#2A2421@0.72:shadowx=1:shadowy=2:shadowcolor=black@0.50:"
-            f"enable='between(t,{t0:.3f},{t1:.3f})'{v_next}"
+            f"{v_cur}[{ov_idx}:v]overlay=0:0:eof_action=repeat:enable='between(t,{t0:.3f},{t1:.3f})'{v_next}"
         )
         v_cur = v_next
 
-    # 은은한 크림 화이트 상단 진행 바
-    filter_parts.append(f"{v_cur}drawbox=x=0:y=0:w='iw*(t/{max(0.5, total_dur):.3f})':h=6:color=#FFFDF7@0.80:t=fill[v_out]")
+    filter_parts.append(f"{v_cur}format=yuv420p[v_out]")
 
-    base_bgm_vol = "0.22" if concept == "A" else "0.28"
+    base_bgm_vol = STYLE_CONFIG["BGM_VOLUME_A"] if concept == "A" else STYLE_CONFIG["BGM_VOLUME_B"]
     fade_out_st = max(0.0, total_dur - 2.0)
     filter_parts.append(f"{a_cur}asplit=2[a_voice][a_sc]")
     filter_parts.append(
@@ -581,8 +831,10 @@ def main():
         target_plan = next((p for p in plans_list if str(p.get("plan_id")) == plan_id), plans_list[0])
         plan_id = str(target_plan.get("plan_id", plan_id))
         theme_title = target_plan.get("theme_title", f"기획안 {plan_id}")
+        source_videos = target_plan.get("source_videos", [])
+        category_tag = target_plan.get("category_tag") or infer_category_tag(source_videos)
     else:
-        target_plan, theme_title = root_data, "오늘의 쇼츠"
+        target_plan, theme_title, category_tag = root_data, "오늘의 쇼츠", "오늘의 일상"
 
     concept_data = target_plan.get(key_map[concept], {})
     cuts = concept_data.get("cuts", [])
@@ -590,14 +842,17 @@ def main():
         raise RuntimeError(f"[기획안 {plan_id} - {concept}]에 편집할 컷 목록이 비어 있습니다.")
 
     top_title = concept_data.get("top_title") or concept_data.get("recommended_title") or theme_title
-    badge_text = concept_data.get("hook_3sec") if concept == "A" else (concept_data.get("subtitle_tone") or theme_title)
-    if len(sanitize_for_font(badge_text)) > 20:
-        badge_text = theme_title
+    fallback_sticker = clean_text_for_soso(
+        concept_data.get("hook_3sec") if concept == "A" else (concept_data.get("subtitle_tone") or "")
+    )
+    if len(fallback_sticker) > 10:
+        fallback_sticker = fallback_sticker[:9]
 
     bgm_style = resolve_bgm_style(concept_data, theme_title, concept)
 
     downloaded, video_meta, cut_items, temp_files = {}, {}, [], []
     try:
+        total_cuts = len(cuts)
         for idx, c in enumerate(cuts):
             src_name = c.get("source_video", "").strip()
             if not src_name:
@@ -622,7 +877,26 @@ def main():
             if actual_dur:
                 temp_files.append(cut_out)
                 sub = c.get("subtitle") or c.get("editorial_caption") or ""
-                cut_items.append({"path": cut_out, "duration": actual_dur, "subtitle": sub})
+                has_highlight = c.get("highlight")
+                if has_highlight is None:
+                    has_highlight = idx in (0, total_cuts - 1)
+                sub_cap = c.get("sub_caption", "")
+                if not sub_cap and idx == total_cuts - 1:
+                    sub_cap = "댓글로 응원 남겨 주세요 ♥"
+                sticker = c.get("sticker", "")
+                if not sticker and idx == 0 and fallback_sticker:
+                    sticker = f"{fallback_sticker} ★"
+
+                cut_items.append({
+                    "path": cut_out,
+                    "duration": actual_dur,
+                    "speaker": c.get("speaker", ""),
+                    "subtitle": sub,
+                    "sub_caption": sub_cap,
+                    "highlight": bool(has_highlight),
+                    "sticker": sticker,
+                    "sticker_color": c.get("sticker_color", ""),
+                })
 
         if not cut_items:
             raise RuntimeError("유효한 컷이 없어 영상을 생성할 수 없습니다.")
@@ -635,9 +909,9 @@ def main():
         final_path = f"/tmp/{output_filename}"
         temp_files.append(final_path)
 
-        render_final_shorts(cut_items, top_title, badge_text, bgm_path, concept, final_path, temp_files)
+        render_final_shorts(cut_items, top_title, category_tag, bgm_path, concept, final_path, temp_files)
         uploaded_id = upload_video_via_webhook(root_folder_id, final_path, output_filename)
-        print(f"완성 쇼츠 output 폴더 저장 완료: {output_filename} (ID: {uploaded_id})")
+        print(f"소소일기 스타일 쇼츠 저장 완료: {output_filename} (ID: {uploaded_id})")
     finally:
         for p in temp_files:
             if os.path.exists(p):
