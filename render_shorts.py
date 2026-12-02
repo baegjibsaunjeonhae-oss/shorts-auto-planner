@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import traceback
+import urllib.parse
 import urllib.request
 import wave
 from typing import List, Optional, Tuple
@@ -17,7 +18,7 @@ from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 TRANSITION_SEC = 0.25
-REPO_BGM_DIR = "assets/bgm"
+BGM_CACHE_DIR = "/tmp/bgm_cache"
 
 
 def get_drive_service():
@@ -126,7 +127,32 @@ def report_error_via_webhook(error_text: str):
         print(f"오류 알림 전송 실패: {e}")
 
 
-# --- BGM 선택 (저장소 assets/bgm/ 우선, 미등록 시 부드러운 내장 앰비언트 패드) ---
+# --- 100% 무인 BGM 자동 선곡 · 무음 제거 · 캐싱 엔진 ---
+STYLE_QUERIES = {
+    "cute": "happy ukulele acoustic instrumental",
+    "upbeat": "upbeat acoustic pop guitar instrumental",
+    "calm": "calm piano ambient lofi instrumental",
+    "emotional": "warm emotional piano strings instrumental",
+    "groovy": "chill lofi hip hop beat instrumental",
+}
+
+
+def resolve_bgm_style(concept_data: dict, theme_title: str, concept: str) -> str:
+    raw = str(concept_data.get("bgm_style", "")).strip().lower()
+    if raw in STYLE_QUERIES:
+        return raw
+    hint = f"{concept_data.get('bgm_mood', '')} {theme_title}".lower()
+    if any(k in hint for k in ("귀여", "아이", "놀이터", "장난감", "cute")):
+        return "cute"
+    if any(k in hint for k in ("잔잔", "감성", "브이로그", "calm", "vlog")):
+        return "calm"
+    if any(k in hint for k in ("감동", "따뜻", "피아노", "emotional")):
+        return "emotional"
+    if any(k in hint for k in ("힙", "세련", "그루브", "groovy")):
+        return "groovy"
+    return "calm" if concept == "B" else "cute"
+
+
 def generate_soft_pad_wav(dest_path: str, duration_sec: float, style: str):
     sr = 44100
     total = max(4.0, duration_sec + 1.0)
@@ -155,22 +181,74 @@ def generate_soft_pad_wav(dest_path: str, duration_sec: float, style: str):
             wf.writeframes(buf)
 
 
-def select_repo_bgm(style: str, total_dur: float, temp_files: List[str]) -> str:
-    if os.path.isdir(REPO_BGM_DIR):
-        audio_files = [
-            os.path.join(REPO_BGM_DIR, f)
-            for f in os.listdir(REPO_BGM_DIR)
-            if f.lower().endswith((".mp3", ".wav", ".m4a", ".ogg"))
-        ]
-        if audio_files:
-            matched = [f for f in audio_files if style in os.path.basename(f).lower()]
-            chosen = random.choice(matched if matched else audio_files)
-            print(f"저장소 BGM 사용: {chosen}")
-            return chosen
+def fetch_and_prepare_auto_bgm(style: str, total_dur: float, temp_files: List[str]) -> str:
+    os.makedirs(BGM_CACHE_DIR, exist_ok=True)
+    cached = [
+        os.path.join(BGM_CACHE_DIR, f)
+        for f in os.listdir(BGM_CACHE_DIR)
+        if f.startswith(f"{style}_") and f.endswith(".wav")
+        and os.path.getsize(os.path.join(BGM_CACHE_DIR, f)) > 1500000
+    ]
+    if cached:
+        chosen = random.choice(cached)
+        print(f"자동 선곡 BGM(캐시) 사용: {os.path.basename(chosen)}")
+        return chosen
+
+    query = urllib.parse.quote(STYLE_QUERIES.get(style, "acoustic instrumental"))
+    api_url = f"https://api.openverse.org/v1/audio/?q={query}&license=cc0&page_size=12"
+
+    prepared_tracks = []
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": "ShortsAutoEngine/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        for idx, item in enumerate(data.get("results", [])):
+            if len(prepared_tracks) >= 3:
+                break
+            dur_ms = item.get("duration")
+            if isinstance(dur_ms, (int, float)) and dur_ms < 15000:
+                continue
+
+            audio_url = item.get("url")
+            if not audio_url:
+                continue
+
+            raw_dl = f"/tmp/raw_bgm_{style}_{idx}"
+            clean_wav = os.path.join(BGM_CACHE_DIR, f"{style}_{len(prepared_tracks)}.wav")
+            try:
+                dl_req = urllib.request.Request(audio_url, headers={"User-Agent": "ShortsAutoEngine/1.0"})
+                with urllib.request.urlopen(dl_req, timeout=20) as a_resp, open(raw_dl, "wb") as out_f:
+                    out_f.write(a_resp.read())
+
+                # 앞부분 무음 자동 제거 + 볼륨 평준화 + 최대 90초 추출
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-i", raw_dl,
+                        "-af", "silenceremove=start_periods=1:start_duration=0.1:start_threshold=-38dB,loudnorm=I=-18:TP=-2.0:LRA=11",
+                        "-t", "90", "-ar", "44100", "-ac", "2",
+                        clean_wav,
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                if os.path.exists(clean_wav) and os.path.getsize(clean_wav) > 1500000:
+                    prepared_tracks.append(clean_wav)
+                    print(f"자동 BGM 확보 및 무음 제거 완료: {item.get('title', clean_wav)}")
+            except Exception:
+                if os.path.exists(clean_wav):
+                    os.remove(clean_wav)
+            finally:
+                if os.path.exists(raw_dl):
+                    os.remove(raw_dl)
+    except Exception as e:
+        print(f"외부 BGM 조회 지연({e}) → 내장 앰비언트 패드로 자동 전환")
+
+    if prepared_tracks:
+        return random.choice(prepared_tracks)
 
     fallback_wav = "/tmp/fallback_pad.wav"
     temp_files.append(fallback_wav)
-    print("assets/bgm 폴더에 음원이 없어 내장 앰비언트 패드를 사용합니다.")
     generate_soft_pad_wav(fallback_wav, total_dur, style)
     return fallback_wav
 
@@ -298,7 +376,6 @@ def cut_clip_no_crop(
     sat = "1.12" if concept == "A" else "1.05"
 
     if src_w > src_h:
-        # 가로/정방형 원본 -> 1080x1920 블러 배경 + 원본 비율 중앙 배치
         fc = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,setsar=1,fps=30,gblur=sigma=22,eq=brightness=-0.18:saturation=0.9[bg];"
@@ -307,14 +384,12 @@ def cut_clip_no_crop(
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]"
         )
     else:
-        # 세로 원본 -> 1080x1920 풀스크린
         fc = (
-            "scale=1080:1920:force_original_aspect_ratio=increase,"
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,setsar=1,fps=30,"
             f"scale=w='trunc(iw*({zoom_expr})/2)*2':h='trunc(ih*({zoom_expr})/2)*2':eval=frame,"
             f"crop=1080:1920,eq=contrast=1.04:saturation={sat}:brightness=0.01,format=yuv420p[vout]"
         )
-        fc = f"[0:v]{fc}"
 
     if has_audio:
         cmd = [
@@ -504,7 +579,7 @@ def main():
     if len(sanitize_for_font(badge_text)) > 20:
         badge_text = theme_title
 
-    bgm_style = str(concept_data.get("bgm_style") or ("calm" if concept == "B" else "cute")).strip().lower()
+    bgm_style = resolve_bgm_style(concept_data, theme_title, concept)
 
     downloaded, video_meta, cut_items, temp_files = {}, {}, [], []
     try:
@@ -538,7 +613,7 @@ def main():
             raise RuntimeError("유효한 컷이 없어 영상을 생성할 수 없습니다.")
 
         total_est = sum(x["duration"] for x in cut_items)
-        bgm_path = select_repo_bgm(bgm_style, total_est, temp_files)
+        bgm_path = fetch_and_prepare_auto_bgm(bgm_style, total_est, temp_files)
 
         date_prefix = plan_file["name"].split("_")[0]
         output_filename = f"{date_prefix}_plan{plan_id}_{concept}_FINAL.mp4"
