@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import math
@@ -15,7 +16,7 @@ from typing import List, Optional, Tuple
 
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload
 
 TRANSITION_SEC = 0.25
 BGM_CACHE_DIR = "/tmp/bgm_cache"
@@ -86,20 +87,34 @@ def download_file(service, file_id: str, dest_path: str):
             _, done = downloader.next_chunk()
 
 
-def upload_video_to_drive(service, folder_id: str, local_path: str, filename: str) -> str:
-    existing = find_video_by_name(service, folder_id, filename)
-    media = MediaFileUpload(local_path, mimetype="video/mp4", resumable=True)
-    if existing:
-        updated = service.files().update(
-            fileId=existing["id"], media_body=media, fields="id, webViewLink"
-        ).execute()
-        return updated.get("id", existing["id"])
+def upload_video_via_webhook(root_folder_id: str, local_path: str, filename: str) -> str:
+    webhook_url = os.environ["APPS_SCRIPT_WEBHOOK_URL"].strip()
+    webhook_token = os.environ["APPS_SCRIPT_WEBHOOK_TOKEN"].strip()
 
-    metadata = {"name": filename, "parents": [folder_id]}
-    created = service.files().create(
-        body=metadata, media_body=media, fields="id, webViewLink"
-    ).execute()
-    return created["id"]
+    with open(local_path, "rb") as f:
+        b64_data = base64.b64encode(f.read()).decode("ascii")
+
+    payload = json.dumps({
+        "token": webhook_token,
+        "folderId": root_folder_id,
+        "type": "upload_base64",
+        "filename": filename,
+        "mimeType": "video/mp4",
+        "base64Data": b64_data,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        webhook_url,
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+
+    if result.get("status") != "ok":
+        raise RuntimeError(f"완성 영상 드라이브 저장 실패: {result.get('message')}")
+    return result.get("fileId", "")
 
 
 def report_error_via_webhook(error_text: str):
@@ -221,7 +236,6 @@ def fetch_and_prepare_auto_bgm(style: str, total_dur: float, temp_files: List[st
                 with urllib.request.urlopen(dl_req, timeout=20) as a_resp, open(raw_dl, "wb") as out_f:
                     out_f.write(a_resp.read())
 
-                # 앞부분 무음 자동 제거 + 볼륨 평준화 + 최대 90초 추출
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-i", raw_dl,
@@ -359,7 +373,6 @@ def cut_clip_no_crop(
     clip_index: int,
     concept: str,
 ) -> Optional[float]:
-    """가로 영상은 원본 비율 유지 + 상하 블러 배경 합성으로 피사체 잘림을 원천 차단"""
     duration, has_audio, src_w, src_h = meta
     start = max(0.0, min(start_sec, max(0.0, duration - 0.5)))
     end = min(duration, end_sec) if duration > 0 else end_sec
@@ -536,7 +549,7 @@ def render_final_shorts(
         "ffmpeg", "-y", *inputs,
         "-filter_complex", ";".join(filter_parts),
         "-map", "[v_out]", "-map", "[a_out]", "-t", f"{total_dur:.3f}",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
         "-movflags", "+faststart", final_path,
     ]
@@ -621,7 +634,7 @@ def main():
         temp_files.append(final_path)
 
         render_final_shorts(cut_items, top_title, badge_text, bgm_path, concept, final_path, temp_files)
-        uploaded_id = upload_video_to_drive(drive, output_folder_id, final_path, output_filename)
+        uploaded_id = upload_video_via_webhook(root_folder_id, final_path, output_filename)
         print(f"완성 쇼츠 output 폴더 저장 완료: {output_filename} (ID: {uploaded_id})")
     finally:
         for p in temp_files:
