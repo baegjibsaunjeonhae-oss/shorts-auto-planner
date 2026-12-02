@@ -37,14 +37,14 @@ class CutTimestamp(BaseModel):
     start: str = Field(description="시작 시간 (MM:SS 형식)")
     end: str = Field(description="종료 시간 (MM:SS 형식)")
     subtitle: str = Field(
-        description="영상 속 실제 한국어 대화 또는 상황에 딱 맞는 센스 있는 쇼츠 하단 자막 (10~18자 이내)"
+        description="소소일기 감성의 담백하고 다정한 한 줄 한글 자막 또는 실제 대화 (10~18자 이내, 느낌표 남발 금지)"
     )
     description: str = Field(description="장면 설명 및 편집 포인트")
 
 
 class ConceptA(BaseModel):
-    top_title: str = Field(description="상단 고정 타이틀 (12~20자 한글)")
-    hook_3sec: str = Field(description="상단 배지용 3초 후킹 문구 (14자 이내)")
+    top_title: str = Field(description="소소일기 감성의 담백한 상단 일기 타이틀 (12~20자 한글)")
+    hook_3sec: str = Field(description="상단 소제목 태그 문구 (12자 이내, 예: 오늘의 작은 기록)")
     recommended_title: str = Field(description="유튜브 업로드용 제목")
     bgm_style: BgmStyleType = Field(description="'cute', 'upbeat', 'groovy', 'calm', 'emotional'")
     estimated_duration_sec: int = Field(description="예상 최종 길이(초)")
@@ -52,10 +52,10 @@ class ConceptA(BaseModel):
 
 
 class ConceptB(BaseModel):
-    top_title: str = Field(description="상단 고정 감성 타이틀 (12~20자 한글)")
+    top_title: str = Field(description="소소일기 감성의 잔잔한 상단 일기 타이틀 (12~20자 한글)")
     bgm_mood: str = Field(description="어울리는 BGM 분위기 설명")
     bgm_style: BgmStyleType = Field(description="'calm', 'emotional', 또는 'cute'")
-    subtitle_tone: str = Field(description="상단 배지용 짧은 감성 키워드 (14자 이내)")
+    subtitle_tone: str = Field(description="상단 소제목 태그 키워드 (12자 이내)")
     cuts: List[CutTimestamp] = Field(description="자연스럽게 이어지는 감성 스토리 컷")
 
 
@@ -65,8 +65,8 @@ class ShortsThemePlan(BaseModel):
     grouping_reason: str = Field(description="같은 쇼츠로 묶은 이유 (장소·복장·상황 일치 근거)")
     source_videos: List[str] = Field(description="이 기획안에 포함된 원본 영상 파일명 목록")
     video_summary: str = Field(description="해당 주제 클립 요약")
-    concept_a_info: ConceptA = Field(description="컨셉 A: 템포 빠른 하이라이트형")
-    concept_b_vlog: ConceptB = Field(description="컨셉 B: 감성/브이로그형")
+    concept_a_info: ConceptA = Field(description="컨셉 A: 경쾌한 일상 하이라이트형")
+    concept_b_vlog: ConceptB = Field(description="컨셉 B: 잔잔한 감성 일기형")
 
 
 class DailyShortsBundle(BaseModel):
@@ -245,8 +245,8 @@ def format_markdown(today_str: str, bundle: DailyShortsBundle) -> str:
             f"- **포함 영상:** {', '.join(f'`{v}`' for v in p.source_videos)}",
             f"- **내용 요약:** {p.video_summary}",
             "",
-            f"### 💡 컨셉 A: 하이라이트형 ({p.concept_a_info.estimated_duration_sec}초)",
-            f"- **상단 고정 제목:** {p.concept_a_info.top_title}",
+            f"### 💡 컨셉 A: 경쾌한 일상 하이라이트 ({p.concept_a_info.estimated_duration_sec}초)",
+            f"- **상단 일기 제목:** {p.concept_a_info.top_title}",
             f"- **유튜브 추천 제목:** {p.concept_a_info.recommended_title}",
             f"- **BGM 스타일:** `{p.concept_a_info.bgm_style}`",
             "- **컷 구성:**",
@@ -256,8 +256,8 @@ def format_markdown(today_str: str, bundle: DailyShortsBundle) -> str:
 
         lines += [
             "",
-            "### 🌿 컨셉 B: 감성 / 브이로그형",
-            f"- **상단 고정 제목:** {p.concept_b_vlog.top_title}",
+            "### 🌿 컨셉 B: 잔잔한 감성 일기형",
+            f"- **상단 일기 제목:** {p.concept_b_vlog.top_title}",
             f"- **BGM 스타일:** `{p.concept_b_vlog.bgm_style}` ({p.concept_b_vlog.bgm_mood})",
             "- **컷 구성:**",
         ]
@@ -288,14 +288,15 @@ def main():
     candidate_models = get_candidate_models(client, PRIMARY_MODEL)
 
     prompt = (
-        "너는 유튜브 쇼츠 전문 편집 PD다. 첨부된 영상 클립의 화면과 오디오를 모두 듣고 아래 규칙에 따라 기획안을 작성해라.\n\n"
+        "너는 감성 일상·육아 유튜브 채널 '소소일기' 스타일의 전문 편집 PD다. 첨부된 영상 클립의 화면과 오디오를 모두 듣고 아래 규칙에 따라 기획안을 작성해라.\n\n"
         "[규칙 1: 관련 영상끼리 주제별 분리 (서로 다른 날/장소/복장 혼합 절대 금지)]\n"
         "- 촬영 장소(실내 vs 야외), 등장인물 복장(반팔 vs 긴팔 등), 활동 맥락이 일치하는 영상끼리만 묶어 독립 기획안(plan_id: '1', '2'...)으로 분리해라.\n\n"
         "[규칙 2: 쇼츠다운 빠른 편집 호흡]\n"
         "- 한 컷을 1.5~4초 단위로 촘촘하게 끊고, 피사체가 기둥·사람에 가려지거나 목적 없이 걷기만 하는 지루한 구간은 제외해라.\n"
-        "- 첫 컷(0~3초)은 가장 역동적인 장면으로 배치해라.\n\n"
-        "[규칙 3: 영상에 직접 합성할 자막 및 BGM]\n"
-        "- subtitle: 해당 구간에서 사람이 말하는 한국어 대사가 들리면 실제 대사를 자연스럽게 옮겨 적고, 대사가 없으면 장면을 살리는 센스 있는 한글 자막(10~18자)을 적어라.\n"
+        "- 첫 컷(0~3초)은 가장 역동적이거나 시선을 끄는 장면으로 배치해라.\n\n"
+        "[규칙 3: 소소일기 스타일 자막 & 제목]\n"
+        "- 자극적인 예능 자막(느낌표 남발, '대박', '1인자 등장' 등)을 피하고, 담백하고 다정한 일기체·구어체로 작성해라.\n"
+        "- subtitle: 실제 한국어 대사가 들리면 자연스럽게 옮겨 적고, 대사가 없으면 장면을 따뜻하게 기록하는 한 줄 자막(10~18자)을 적어라.\n"
         "- source_video는 실제 파일명만 사용하고, 시간은 'MM:SS' 형식으로 작성해라."
     )
 
