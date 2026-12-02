@@ -267,16 +267,17 @@ def fetch_and_prepare_auto_bgm(style: str, total_dur: float, temp_files: List[st
     return fallback_wav
 
 
-# --- 한글 폰트 및 줄바꿈 ---
+# --- 소소일기 감성 한글 폰트 및 여백 줄바꿈 ---
 def find_korean_font() -> str:
     for path in (
-        "/usr/share/fonts/truetype/nanum/NanumSquareRoundEB.ttf",
         "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
-        "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumBarunpenB.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumSquareRoundR.ttf",
+        "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
     ):
         if os.path.exists(path):
             return path
-    return "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    return "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
 
 def sanitize_for_font(text: str) -> str:
@@ -380,20 +381,20 @@ def cut_clip_no_crop(
     if clip_dur < 0.5:
         return None
 
-    zoom_amt = 0.05 if concept == "A" else 0.03
+    zoom_amt = 0.04 if concept == "A" else 0.03
     zoom_expr = (
         f"1+{zoom_amt:.3f}*(t/{clip_dur:.3f})"
         if clip_index % 2 == 0
         else f"1+{zoom_amt:.3f}*(1-t/{clip_dur:.3f})"
     )
-    sat = "1.12" if concept == "A" else "1.05"
+    sat = "1.08" if concept == "A" else "1.04"
 
     if src_w > src_h:
         fc = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,setsar=1,fps=30,gblur=sigma=22,eq=brightness=-0.18:saturation=0.9[bg];"
+            "crop=1080:1920,setsar=1,fps=30,gblur=sigma=24,eq=brightness=-0.16:saturation=0.88[bg];"
             f"[0:v]scale=w='trunc(1080*({zoom_expr})/2)*2':h=-2:eval=frame,"
-            f"setsar=1,fps=30,eq=contrast=1.04:saturation={sat}:brightness=0.01[fg];"
+            f"setsar=1,fps=30,eq=contrast=1.03:saturation={sat}:brightness=0.01[fg];"
             "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]"
         )
     else:
@@ -401,7 +402,7 @@ def cut_clip_no_crop(
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
             "crop=1080:1920,setsar=1,fps=30,"
             f"scale=w='trunc(iw*({zoom_expr})/2)*2':h='trunc(ih*({zoom_expr})/2)*2':eval=frame,"
-            f"crop=1080:1920,eq=contrast=1.04:saturation={sat}:brightness=0.01,format=yuv420p[vout]"
+            f"crop=1080:1920,eq=contrast=1.03:saturation={sat}:brightness=0.01,format=yuv420p[vout]"
         )
 
     if has_audio:
@@ -461,7 +462,7 @@ def render_final_shorts(
         cut_items[0]["t_start"] = 0.0
         cum_dur = cut_items[0]["duration"]
         cut_items[0]["t_end"] = cum_dur
-        trans_pool = ["zoomin", "smoothleft", "fade", "smoothup"] if concept == "A" else ["dissolve", "fade", "smoothright"]
+        trans_pool = ["fade", "dissolve", "smoothleft"] if concept == "A" else ["dissolve", "fade", "smoothright"]
 
         for i in range(1, n):
             d_i = cut_items[i]["duration"]
@@ -479,18 +480,19 @@ def render_final_shorts(
             cut_items[i]["t_end"] = cum_dur
         total_dur = cum_dur
 
-    wrapped_badge = wrap_korean_text(badge_text, max_units=22, max_lines=1)
-    wrapped_title = wrap_korean_text(top_title, max_units=22, max_lines=2)
+    # --- 소소일기 감성 상단 헤더 (따뜻한 아이보리 소제목 태그 + 여백 있는 순백색 일기 타이틀) ---
+    wrapped_badge = wrap_korean_text(badge_text, max_units=24, max_lines=1)
+    wrapped_title = wrap_korean_text(top_title, max_units=26, max_lines=2)
 
     if wrapped_badge:
         badge_file = "/tmp/top_badge.txt"
         with open(badge_file, "w", encoding="utf-8") as f:
             f.write(wrapped_badge)
         temp_files.append(badge_file)
-        box_col = "#FFD400@0.95" if concept == "A" else "#FFFFFF@0.90"
         filter_parts.append(
             f"{v_cur}drawtext=fontfile='{font_path}':textfile='{escape_ffmpeg_path(badge_file)}':"
-            f"fontcolor=#111111:fontsize=34:x=(w-text_w)/2:y=115:box=1:boxcolor={box_col}:boxborderw=12[v_badge]"
+            f"fontcolor=#3D352E:fontsize=27:x=(w-text_w)/2:y=135:"
+            f"box=1:boxcolor=#FFFDF7@0.88:boxborderw=10[v_badge]"
         )
         v_cur = "[v_badge]"
 
@@ -501,14 +503,14 @@ def render_final_shorts(
         temp_files.append(title_file)
         filter_parts.append(
             f"{v_cur}drawtext=fontfile='{font_path}':textfile='{escape_ffmpeg_path(title_file)}':"
-            f"fontcolor=white:fontsize=56:line_spacing=12:x=(w-text_w)/2:y=185:"
-            f"borderw=4:bordercolor=black@0.85:shadowx=3:shadowy=3:shadowcolor=black@0.7:"
-            f"box=1:boxcolor=black@0.42:boxborderw=18[v_title]"
+            f"fontcolor=#FFFFFF:fontsize=44:line_spacing=14:x=(w-text_w)/2:y=198:"
+            f"borderw=2:bordercolor=#2C2623@0.68:shadowx=1:shadowy=2:shadowcolor=black@0.48[v_title]"
         )
         v_cur = "[v_title]"
 
+    # --- 소소일기 감성 하단 자막 (검은 사각 박스 제거 · 담백한 크림화이트 · 여백 있는 38pt) ---
     for idx, item in enumerate(cut_items):
-        wrapped = wrap_korean_text(item.get("subtitle", ""), max_units=24, max_lines=2)
+        wrapped = wrap_korean_text(item.get("subtitle", ""), max_units=26, max_lines=2)
         if not wrapped:
             continue
         sub_file = f"/tmp/sub_{idx:03d}.txt"
@@ -516,19 +518,19 @@ def render_final_shorts(
             f.write(wrapped)
         temp_files.append(sub_file)
 
-        t0 = max(0.0, item["t_start"] + 0.05)
-        t1 = max(t0 + 0.25, item["t_end"] - 0.05)
+        t0 = max(0.0, item["t_start"] + 0.08)
+        t1 = max(t0 + 0.25, item["t_end"] - 0.08)
         v_next = f"[vsub{idx}]"
         filter_parts.append(
             f"{v_cur}drawtext=fontfile='{font_path}':textfile='{escape_ffmpeg_path(sub_file)}':"
-            f"fontcolor=#FFF59D:fontsize=48:line_spacing=10:x=(w-text_w)/2:y=1460:"
-            f"borderw=3:bordercolor=black@0.9:box=1:boxcolor=black@0.65:boxborderw=18:"
+            f"fontcolor=#FFFDF9:fontsize=38:line_spacing=12:x=(w-text_w)/2:y=1480:"
+            f"borderw=2:bordercolor=#2A2421@0.72:shadowx=1:shadowy=2:shadowcolor=black@0.50:"
             f"enable='between(t,{t0:.3f},{t1:.3f})'{v_next}"
         )
         v_cur = v_next
 
-    bar_col = "#FFD400@0.95" if concept == "A" else "#A8E6CF@0.95"
-    filter_parts.append(f"{v_cur}drawbox=x=0:y=0:w='iw*(t/{max(0.5, total_dur):.3f})':h=12:color={bar_col}:t=fill[v_out]")
+    # 은은한 크림 화이트 상단 진행 바
+    filter_parts.append(f"{v_cur}drawbox=x=0:y=0:w='iw*(t/{max(0.5, total_dur):.3f})':h=6:color=#FFFDF7@0.80:t=fill[v_out]")
 
     base_bgm_vol = "0.22" if concept == "A" else "0.28"
     fade_out_st = max(0.0, total_dur - 2.0)
