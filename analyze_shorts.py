@@ -36,7 +36,9 @@ class CutTimestamp(BaseModel):
     source_video: str = Field(description="원본 영상 파일명 (예: 20261202_105928.mp4)")
     start: str = Field(description="시작 시간 (MM:SS 형식)")
     end: str = Field(description="종료 시간 (MM:SS 형식)")
-    editorial_caption: str = Field(description="대사가 없는 장면에서 보조로 띄울 짧은 상황 자막 (10~16자)")
+    subtitle: str = Field(
+        description="영상 속 실제 한국어 대화 또는 상황에 딱 맞는 센스 있는 쇼츠 하단 자막 (10~18자 이내)"
+    )
     description: str = Field(description="장면 설명 및 편집 포인트")
 
 
@@ -80,10 +82,20 @@ def get_drive_service():
     return build("drive", "v3", credentials=creds)
 
 
-def list_recent_unprocessed_videos(service, folder_id: str, processed_ids: set):
+def get_output_folder_id(service, root_folder_id: str) -> str:
+    query = (
+        f"'{root_folder_id}' in parents and name = 'output' "
+        f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    res = service.files().list(q=query, pageSize=1, fields="files(id)").execute()
+    files = res.get("files", [])
+    return files[0]["id"] if files else root_folder_id
+
+
+def list_recent_unprocessed_videos(service, root_folder_id: str, processed_ids: set):
     cutoff_utc = (datetime.now(timezone.utc) - timedelta(hours=36)).strftime("%Y-%m-%dT%H:%M:%SZ")
     query = (
-        f"'{folder_id}' in parents and mimeType contains 'video/' "
+        f"'{root_folder_id}' in parents and mimeType contains 'video/' "
         f"and not name contains '_FINAL.mp4' "
         f"and createdTime >= '{cutoff_utc}' and trashed = false"
     )
@@ -240,7 +252,7 @@ def format_markdown(today_str: str, bundle: DailyShortsBundle) -> str:
             "- **컷 구성:**",
         ]
         for idx, c in enumerate(p.concept_a_info.cuts, 1):
-            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) — {c.description}")
+            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) [{c.subtitle}] — {c.description}")
 
         lines += [
             "",
@@ -250,22 +262,23 @@ def format_markdown(today_str: str, bundle: DailyShortsBundle) -> str:
             "- **컷 구성:**",
         ]
         for idx, c in enumerate(p.concept_b_vlog.cuts, 1):
-            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) — {c.description}")
+            lines.append(f"  {idx}. **`{c.source_video}`** (`{c.start}~{c.end}`) [{c.subtitle}] — {c.description}")
         lines += ["", "---", ""]
     return "\n".join(lines)
 
 
 def main():
     sys.stdout.reconfigure(line_buffering=True)
-    folder_id = os.environ["GDRIVE_FOLDER_ID"].strip()
+    root_folder_id = os.environ["GDRIVE_FOLDER_ID"].strip()
     drive = get_drive_service()
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"].strip())
 
-    ledger_file = find_file_by_name(drive, folder_id, LEDGER_FILENAME)
+    output_folder_id = get_output_folder_id(drive, root_folder_id)
+    ledger_file = find_file_by_name(drive, output_folder_id, LEDGER_FILENAME)
     ledger_data = read_json_file(drive, ledger_file["id"]) if ledger_file else {}
     processed_ids = set(ledger_data.get("processed_video_ids", []))
 
-    videos = list_recent_unprocessed_videos(drive, folder_id, processed_ids)
+    videos = list_recent_unprocessed_videos(drive, root_folder_id, processed_ids)
     if not videos:
         print("새로 분석할 미처리 영상이 없습니다.")
         return
@@ -275,14 +288,14 @@ def main():
     candidate_models = get_candidate_models(client, PRIMARY_MODEL)
 
     prompt = (
-        "너는 유튜브 쇼츠 전문 편집 PD다. 첨부된 영상 클립들을 시청하고 아래 규칙에 따라 기획안을 작성해라.\n\n"
+        "너는 유튜브 쇼츠 전문 편집 PD다. 첨부된 영상 클립의 화면과 오디오를 모두 듣고 아래 규칙에 따라 기획안을 작성해라.\n\n"
         "[규칙 1: 관련 영상끼리 주제별 분리 (서로 다른 날/장소/복장 혼합 절대 금지)]\n"
         "- 촬영 장소(실내 vs 야외), 등장인물 복장(반팔 vs 긴팔 등), 활동 맥락이 일치하는 영상끼리만 묶어 독립 기획안(plan_id: '1', '2'...)으로 분리해라.\n\n"
         "[규칙 2: 쇼츠다운 빠른 편집 호흡]\n"
         "- 한 컷을 1.5~4초 단위로 촘촘하게 끊고, 피사체가 기둥·사람에 가려지거나 목적 없이 걷기만 하는 지루한 구간은 제외해라.\n"
         "- 첫 컷(0~3초)은 가장 역동적인 장면으로 배치해라.\n\n"
-        "[규칙 3: 자막 & BGM]\n"
-        "- 실제 음성 자막은 렌더링 엔진이 음성 인식으로 자동 추출하므로, editorial_caption에는 대사가 없는 행동 장면에서만 쓸 짧은 상황 자막(10~16자)을 적어라.\n"
+        "[규칙 3: 영상에 직접 합성할 자막 및 BGM]\n"
+        "- subtitle: 해당 구간에서 사람이 말하는 한국어 대사가 들리면 실제 대사를 자연스럽게 옮겨 적고, 대사가 없으면 장면을 살리는 센스 있는 한글 자막(10~18자)을 적어라.\n"
         "- source_video는 실제 파일명만 사용하고, 시간은 'MM:SS' 형식으로 작성해라."
     )
 
@@ -320,19 +333,19 @@ def main():
 
         file_prefix = f"{today_str}_{now_kst.strftime('%H%M')}_daily_shorts"
         upload_text_via_webhook(
-            folder_id, f"{file_prefix}_plan.json", bundle.model_dump_json(indent=2), "application/json"
+            root_folder_id, f"{file_prefix}_plan.json", bundle.model_dump_json(indent=2), "application/json"
         )
         upload_text_via_webhook(
-            folder_id, f"{file_prefix}_report.md", format_markdown(today_str, bundle), "text/markdown"
+            root_folder_id, f"{file_prefix}_report.md", format_markdown(today_str, bundle), "text/markdown"
         )
 
         processed_ids.update(v["id"] for v in videos)
         updated_ledger = json.dumps({"processed_video_ids": list(processed_ids)[-500:]}, indent=2)
         upload_text_via_webhook(
-            folder_id, LEDGER_FILENAME, updated_ledger, "application/json",
+            root_folder_id, LEDGER_FILENAME, updated_ledger, "application/json",
             existing_file_id=ledger_file["id"] if ledger_file else ""
         )
-        print(f"드라이브 기획안 저장 완료 ({len(bundle.plans)}개 주제)")
+        print(f"output 폴더에 기획안 저장 완료 ({len(bundle.plans)}개 주제)")
     finally:
         for u in all_uploaded:
             try:
