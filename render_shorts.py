@@ -22,23 +22,26 @@ from PIL import Image, ImageDraw, ImageFont
 
 # =====================================================================
 # [간편 디자인 미세 조정] 아래 숫자만 수정해도 레이아웃이 바로 바뀝니다.
+# - 박스/알약/스티커/반짝이 제거: 굵은 검은 테두리 + 깔끔한 1줄 자막 스타일
+# - 15초 화면 정지 방지(EOF 안전 마진) + 켄번즈 줌/전역 색감 필터 제거
+# - 화자 유무 기반 타임라인 BGM 더킹 적용
 # =====================================================================
 STYLE_CONFIG = {
     "CHANNEL_NAME": "소소일기",
-    "PILL_Y": 84,                 # 상단 듀얼 배지 높이 (작을수록 위)
-    "PILL_FONT_SIZE": 27,         # 상단 배지 글자 크기
-    "TITLE_Y": 162,               # 상단 고정 제목 높이
-    "TITLE_FONT_SIZE": 52,        # 상단 제목 글자 크기 (17자 초과 시 자동 축소)
-    "STICKER_FONT_SIZE": 31,      # 상황 캡슐 스티커 글자 크기
-    "STICKER_Y_RIGHT": 375,       # 오른쪽 스티커 높이
-    "STICKER_Y_LEFT": 420,        # 왼쪽 스티커 높이
-    "SUBTITLE_Y": 1430,           # 하단 메인 자막 높이 (클수록 아래)
-    "SUBTITLE_FONT_SIZE": 52,     # 하단 메인 자막 글자 크기
-    "SUB_CAPTION_FONT_SIZE": 34,  # 괄호 보조 리액션 글자 크기
-    "SPEAKER_FONT_SIZE": 25,      # 화자 알약 배지 글자 크기
-    "BGM_VOLUME_A": "0.22",       # 컨셉 A 배경음악 볼륨 (0.15~0.35 권장)
-    "BGM_VOLUME_B": "0.28",       # 컨셉 B 배경음악 볼륨
-    "TRANSITION_SEC": 0.20,       # 컷 전환 페이드 길이(초)
+    "CHANNEL_Y": 96,                  # 상단 작은 채널명 높이
+    "CHANNEL_FONT_SIZE": 30,          # 상단 채널명 글자 크기
+    "TITLE_Y": 152,                   # 상단 고정 제목 높이
+    "TITLE_FONT_SIZE": 64,            # 상단 제목 기본 글자 크기 (길면 자동 축소)
+    "TITLE_STROKE_WIDTH": 8,          # 상단 제목 검은 테두리 두께
+    "SUBTITLE_Y": 1470,               # 하단 1줄 메인 자막 높이 (클수록 아래)
+    "SUBTITLE_FONT_SIZE": 58,         # 하단 메인 자막 기본 글자 크기 (1줄 맞춤 자동 축소)
+    "SUBTITLE_MIN_FONT_SIZE": 40,     # 하단 자막 최소 글자 크기
+    "SUBTITLE_STROKE_WIDTH": 8,       # 하단 자막 검은 테두리 두께
+    "BGM_VOL_SPEECH": 0.10,           # 대사(화자) 있는 컷의 BGM 볼륨
+    "BGM_VOL_NORMAL_A": 0.24,         # 대사 없는 컷의 BGM 볼륨 (컨셉 A)
+    "BGM_VOL_NORMAL_B": 0.28,         # 대사 없는 컷의 BGM 볼륨 (컨셉 B)
+    "EOF_SAFETY_MARGIN_SEC": 0.40,    # 원본 영상 끝부분 정지 방지 안전 마진(초)
+    "TRANSITION_SEC": 0.18,           # 컷 전환 페이드 길이(초)
 }
 # =====================================================================
 
@@ -292,20 +295,22 @@ def fetch_and_prepare_auto_bgm(style: str, total_dur: float, temp_files: List[st
     return fallback_wav
 
 
-# --- 소소일기 채널 1:1 비주얼 오버레이 (Pillow RGBA 렌더링) ---
+# --- 심플 무박스(No-Box) 1줄 자막 & 상단 타이틀 오버레이 (Pillow RGBA) ---
 def find_font_path(bold: bool = True) -> str:
     candidates = (
         [
             "/usr/share/fonts/truetype/nanum/NanumSquareRoundEB.ttf",
-            "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
             "/usr/share/fonts/truetype/nanum/NanumGothicExtraBold.ttf",
+            "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
             "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         ]
         if bold
         else [
             "/usr/share/fonts/truetype/nanum/NanumSquareRoundB.ttf",
             "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
             "/usr/share/fonts/truetype/nanum/NanumSquareRoundR.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ]
     )
     for path in candidates:
@@ -316,265 +321,252 @@ def find_font_path(bold: bool = True) -> str:
 
 def clean_text_for_soso(text: str) -> str:
     s = str(text or "")
-    s = s.replace("✨", "").replace("✦", "").replace("⭐", "★").replace("💛", "♥").replace("❤️", "♥").replace("🤍", "♥")
+    s = (
+        s.replace("✨", "")
+        .replace("✦", "")
+        .replace("⭐", "★")
+        .replace("💛", "♥")
+        .replace("❤️", "♥")
+        .replace("🤍", "♥")
+    )
     cleaned = re.sub(
-        r"[^\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318Fa-zA-Z0-9\s.,!?~·:;()\[\]\"'\-+/%&★♥]",
+        r"[^\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318Fa-zA-Z0-9\s.,!?~·:;()\[\]\"'\-+/%&★♥♬]",
         "",
         s,
     )
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def wrap_lines(text: str, max_units: int = 24, max_lines: int = 2) -> List[str]:
-    clean = clean_text_for_soso(text)
-    if not clean:
-        return []
-    words = clean.split(" ")
-    lines, cur_line, cur_units = [], "", 0
-
-    def u_len(ch: str) -> int:
-        return 2 if ord(ch) > 127 else 1
-
-    for word in words:
-        w_units = sum(u_len(c) for c in word)
-        sp = 1 if cur_line else 0
-        if cur_units + sp + w_units <= max_units:
-            cur_line = f"{cur_line} {word}".strip()
-            cur_units += sp + w_units
-        else:
-            if cur_line:
-                lines.append(cur_line)
-                if len(lines) >= max_lines:
-                    break
-            cur_line, cur_units = word, w_units
-
-    if cur_line and len(lines) < max_lines:
-        lines.append(cur_line)
-    return lines[:max_lines]
-
-
-def draw_sparkle(draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, fill=(255, 224, 102, 255)):
-    inner = r * 0.28
-    pts = [
-        (cx, cy - r),
-        (cx + inner, cy - inner),
-        (cx + r, cy),
-        (cx + inner, cy + inner),
-        (cx, cy + r),
-        (cx - inner, cy + inner),
-        (cx - r, cy),
-        (cx - inner, cy - inner),
-    ]
-    shadow_pts = [(x, y + 2) for x, y in pts]
-    draw.polygon(shadow_pts, fill=(15, 15, 15, 200))
-    draw.polygon(pts, fill=fill, outline=(30, 25, 20, 220))
-
-
-def measure_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, sw: int = 0) -> Tuple[int, int, int, int]:
+def measure_text(
+    draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, sw: int = 0
+) -> Tuple[int, int, int, int]:
     bbox = draw.textbbox((0, 0), text, font=font, stroke_width=sw)
     return bbox[2] - bbox[0], bbox[3] - bbox[1], bbox[0], bbox[1]
 
 
-def draw_pill(
-    draw: ImageDraw.ImageDraw,
-    x: int,
-    y: int,
-    text: str,
-    font: ImageFont.FreeTypeFont,
-    bg_rgba: Tuple[int, int, int, int],
-    fg_rgba: Tuple[int, int, int, int],
-    px: int = 22,
-    py: int = 11,
-    border_rgba: Optional[Tuple[int, int, int, int]] = None,
-    dot_rgba: Optional[Tuple[int, int, int, int]] = None,
-) -> Tuple[int, int]:
-    tw, th, bx, by = measure_text(draw, text, font, 0)
-    dot_space = 22 if dot_rgba else 0
-    pw = tw + px * 2 + dot_space
-    ph = th + py * 2
-    radius = ph // 2
+def split_balanced_two_lines(text: str, max_chars_single: int = 11) -> List[str]:
+    clean = clean_text_for_soso(text)
+    if not clean:
+        return []
+    if len(clean) <= max_chars_single:
+        return [clean]
 
-    draw.rounded_rectangle([x, y + 4, x + pw, y + ph + 4], radius=radius, fill=(0, 0, 0, 90))
-    draw.rounded_rectangle(
-        [x, y, x + pw, y + ph],
-        radius=radius,
-        fill=bg_rgba,
-        outline=border_rgba,
-        width=3 if border_rgba else 0,
-    )
+    words = clean.split(" ")
+    if len(words) == 1:
+        mid = len(clean) // 2
+        return [clean[:mid], clean[mid:]]
 
-    tx = x + px + dot_space
-    ty = y + (ph - th) // 2 - by
-    if dot_rgba:
-        dr = 6
-        dcx = x + px + dr
-        dcy = y + ph // 2
-        draw.ellipse([dcx - dr, dcy - dr, dcx + dr, dcy + dr], fill=dot_rgba)
+    best_split = 1
+    best_diff = 10**9
+    for i in range(1, len(words)):
+        left = " ".join(words[:i])
+        right = " ".join(words[i:])
+        diff = abs(len(left) - len(right))
+        if diff < best_diff:
+            best_diff = diff
+            best_split = i
 
-    draw.text((tx, ty), text, font=font, fill=fg_rgba)
-    return pw, ph
+    return [" ".join(words[:best_split]), " ".join(words[best_split:])]
 
 
-def draw_outlined_centered_lines(
+def fit_font_to_width(
     draw: ImageDraw.ImageDraw,
     lines: List[str],
+    font_path: str,
+    start_size: int,
+    min_size: int,
+    max_width: int,
+    stroke_w: int,
+) -> ImageFont.FreeTypeFont:
+    size = start_size
+    while size > min_size:
+        font = ImageFont.truetype(font_path, size)
+        widest = max((measure_text(draw, line, font, stroke_w)[0] for line in lines), default=0)
+        if widest <= max_width:
+            return font
+        size -= 2
+    return ImageFont.truetype(font_path, min_size)
+
+
+def draw_outlined_text_centered(
+    draw: ImageDraw.ImageDraw,
+    text: str,
     center_x: int,
-    start_y: int,
+    top_y: int,
     font: ImageFont.FreeTypeFont,
     fill_rgba: Tuple[int, int, int, int],
-    stroke_w: int = 6,
-    line_gap: int = 14,
-    sparkles: bool = False,
+    stroke_w: int = 8,
+    highlight_word: str = "",
+    highlight_rgba: Tuple[int, int, int, int] = (255, 232, 92, 255),
 ) -> int:
-    cur_y = start_y
-    for idx, line in enumerate(lines):
-        tw, th, bx, by = measure_text(draw, line, font, stroke_w)
-        tx = int(center_x - tw / 2)
-        draw.text((tx - bx, cur_y - by + 4), line, font=font, fill=(0, 0, 0, 145), stroke_width=stroke_w, stroke_fill=(0, 0, 0, 145))
-        draw.text((tx - bx, cur_y - by), line, font=font, fill=fill_rgba, stroke_width=stroke_w, stroke_fill=(18, 18, 18, 245))
+    tw, th, bx, by = measure_text(draw, text, font, stroke_w)
+    start_x = int(center_x - tw / 2)
 
-        if sparkles and idx == 0:
-            sp_y = cur_y + th / 2
-            draw_sparkle(draw, tx - 26, sp_y, 16)
-            draw_sparkle(draw, tx + tw + 26, sp_y, 16)
+    hw = clean_text_for_soso(highlight_word)
+    if hw and hw in text:
+        idx = text.find(hw)
+        segments = [
+            (text[:idx], fill_rgba),
+            (hw, highlight_rgba),
+            (text[idx + len(hw):], fill_rgba),
+        ]
+    else:
+        segments = [(text, fill_rgba)]
 
-        cur_y += th + line_gap
-    return cur_y
+    cur_x = start_x
+    for seg_text, seg_color in segments:
+        if not seg_text:
+            continue
+        # 부드러운 드롭 섀도우
+        draw.text(
+            (cur_x - bx, top_y - by + 4),
+            seg_text,
+            font=font,
+            fill=(0, 0, 0, 150),
+            stroke_width=stroke_w,
+            stroke_fill=(0, 0, 0, 150),
+        )
+        # 본문 + 굵은 검은 테두리
+        draw.text(
+            (cur_x - bx, top_y - by),
+            seg_text,
+            font=font,
+            fill=seg_color,
+            stroke_width=stroke_w,
+            stroke_fill=(12, 12, 12, 255),
+        )
+        advance = draw.textlength(seg_text, font=font)
+        cur_x += advance
+
+    return top_y + th
 
 
 def create_soso_header_png(top_title: str, category_tag: str, dest_path: str):
+    """박스/배지 없이 깔끔한 상단 채널명 + 2줄 강조 타이틀(노랑/흰색) 렌더링."""
     img = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
 
+    # 자막 가독성용 은은한 상·하단 그라데이션 (과한 어두움/박스 없음)
     grad = Image.new("RGBA", (1, VIDEO_H), (0, 0, 0, 0))
     px_map = grad.load()
-    for y in range(0, 420):
-        alpha = int(155 * ((1.0 - y / 420.0) ** 1.4))
+    for y in range(0, 380):
+        alpha = int(145 * ((1.0 - y / 380.0) ** 1.45))
         px_map[0, y] = (0, 0, 0, alpha)
-    for y in range(1260, VIDEO_H):
-        t = (y - 1260) / float(VIDEO_H - 1260)
-        alpha = int(165 * (t ** 1.3))
+    for y in range(1320, VIDEO_H):
+        t = (y - 1320) / float(VIDEO_H - 1320)
+        alpha = int(135 * (t ** 1.4))
         px_map[0, y] = (0, 0, 0, alpha)
     img.alpha_composite(grad.resize((VIDEO_W, VIDEO_H)))
 
     draw = ImageDraw.Draw(img)
-    font_pill = ImageFont.truetype(find_font_path(bold=True), STYLE_CONFIG["PILL_FONT_SIZE"])
-    is_past = "추억" in category_tag or "과거" in category_tag
+    bold_font_path = find_font_path(bold=True)
 
-    left_text = STYLE_CONFIG["CHANNEL_NAME"]
-    right_text = clean_text_for_soso(category_tag) or "오늘의 일상"
+    # 1. 상단 미니 채널명 (박스 없음)
+    channel_label = clean_text_for_soso(STYLE_CONFIG["CHANNEL_NAME"])
+    if channel_label:
+        font_ch = ImageFont.truetype(bold_font_path, STYLE_CONFIG["CHANNEL_FONT_SIZE"])
+        draw_outlined_text_centered(
+            draw,
+            channel_label,
+            VIDEO_W // 2,
+            STYLE_CONFIG["CHANNEL_Y"],
+            font_ch,
+            fill_rgba=(245, 240, 228, 235),
+            stroke_w=3,
+        )
 
-    lw, _, _, _ = measure_text(draw, left_text, font_pill)
-    rw, _, _, _ = measure_text(draw, right_text, font_pill)
-    left_pw = lw + 22 * 2 + 22
-    right_pw = rw + 22 * 2 + 22
-    gap = 16
-    start_x = (VIDEO_W - (left_pw + gap + right_pw)) // 2
-    pill_y = STYLE_CONFIG["PILL_Y"]
-
-    draw_pill(
-        draw, start_x, pill_y, left_text, font_pill,
-        bg_rgba=(247, 203, 72, 245), fg_rgba=(35, 28, 22, 255),
-        px=22, py=11, border_rgba=(255, 255, 255, 210), dot_rgba=(65, 48, 30, 220),
-    )
-
-    if is_past:
-        r_bg, r_fg, r_dot = (92, 68, 56, 240), (255, 248, 236, 255), (247, 203, 72, 240)
-    else:
-        r_bg, r_fg, r_dot = (34, 166, 158, 245), (255, 255, 255, 255), (255, 234, 140, 245)
-
-    draw_pill(
-        draw, start_x + left_pw + gap, pill_y, right_text, font_pill,
-        bg_rgba=r_bg, fg_rgba=r_fg,
-        px=22, py=11, border_rgba=(255, 255, 255, 200), dot_rgba=r_dot,
-    )
-
+    # 2. 상단 메인 타이틀 (1줄: 노랑 / 2줄: 흰색, 굵은 검은 테두리)
     clean_title = clean_text_for_soso(top_title)
     if clean_title:
-        base_title_sz = STYLE_CONFIG["TITLE_FONT_SIZE"]
-        title_size = base_title_sz if len(clean_title) <= 17 else max(38, base_title_sz - 7)
-        font_title = ImageFont.truetype(find_font_path(bold=True), title_size)
-        title_lines = wrap_lines(clean_title, max_units=30, max_lines=2)
-        draw_outlined_centered_lines(
-            draw, title_lines, VIDEO_W // 2, STYLE_CONFIG["TITLE_Y"], font_title,
-            fill_rgba=(255, 255, 255, 255), stroke_w=6, line_gap=14, sparkles=True,
+        title_lines = split_balanced_two_lines(clean_title, max_chars_single=11)
+        sw = STYLE_CONFIG["TITLE_STROKE_WIDTH"]
+        font_title = fit_font_to_width(
+            draw,
+            title_lines,
+            bold_font_path,
+            start_size=STYLE_CONFIG["TITLE_FONT_SIZE"],
+            min_size=44,
+            max_width=VIDEO_W - 140,
+            stroke_w=sw,
         )
+        cur_y = STYLE_CONFIG["TITLE_Y"]
+        for idx, line in enumerate(title_lines):
+            line_color = (255, 232, 92, 255) if idx == 0 else (255, 255, 255, 255)
+            cur_y = draw_outlined_text_centered(
+                draw,
+                line,
+                VIDEO_W // 2,
+                cur_y,
+                font_title,
+                fill_rgba=line_color,
+                stroke_w=sw,
+            )
+            cur_y += 14
 
     img.save(dest_path, "PNG")
 
 
 def create_soso_cut_overlay_png(cut_item: dict, cut_index: int, dest_path: str):
+    """캡처 스타일의 심플한 하단 1줄 흰색 자막 + 굵은 검은 테두리 (박스/스티커/화자배지 없음)."""
     img = Image.new("RGBA", (VIDEO_W, VIDEO_H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # 1. 좌/우 상단 플로팅 상황 스티커
-    sticker_text = clean_text_for_soso(cut_item.get("sticker", ""))
-    if sticker_text:
-        sticker_palette = {
-            "blue": (74, 158, 230, 240),
-            "red": (224, 82, 99, 240),
-            "orange": (235, 146, 44, 240),
-            "green": (58, 166, 107, 240),
-        }
-        c_key = str(cut_item.get("sticker_color", "")).lower()
-        bg_col = sticker_palette.get(c_key, list(sticker_palette.values())[cut_index % 4])
-        font_stk = ImageFont.truetype(find_font_path(bold=True), STYLE_CONFIG["STICKER_FONT_SIZE"])
-        sw, _, _, _ = measure_text(draw, sticker_text, font_stk)
-        pw = sw + 24 * 2
-        if cut_index % 2 == 0:
-            sx = VIDEO_W - pw - 68
-            sy = STYLE_CONFIG["STICKER_Y_RIGHT"]
-        else:
-            sx = 68
-            sy = STYLE_CONFIG["STICKER_Y_LEFT"]
-        draw_pill(
-            draw, sx, sy, sticker_text, font_stk,
-            bg_rgba=bg_col, fg_rgba=(255, 255, 255, 255),
-            px=24, py=12, border_rgba=(255, 255, 255, 230),
-        )
-
-    # 2. 하단 3단 자막 (화자 알약 -> 메인 자막 -> 괄호 보조 리액션)
-    speaker = clean_text_for_soso(cut_item.get("speaker", ""))
     main_sub = clean_text_for_soso(cut_item.get("subtitle", ""))
-    sub_cap = clean_text_for_soso(cut_item.get("sub_caption", ""))
-    is_highlight = bool(cut_item.get("highlight", False))
+    if not main_sub:
+        img.save(dest_path, "PNG")
+        return
 
-    base_y = STYLE_CONFIG["SUBTITLE_Y"]
-    if speaker:
-        spk_font = ImageFont.truetype(find_font_path(bold=True), STYLE_CONFIG["SPEAKER_FONT_SIZE"])
-        spk_w, _, _, _ = measure_text(draw, speaker, spk_font)
-        spk_pw = spk_w + 18 * 2
-        if "아빠" in speaker:
-            spk_bg = (58, 148, 220, 245)
-        elif "엄마" in speaker:
-            spk_bg = (226, 109, 138, 245)
-        else:
-            spk_bg = (238, 148, 38, 245)
-        draw_pill(
-            draw, (VIDEO_W - spk_pw) // 2, base_y - 54, speaker, spk_font,
-            bg_rgba=spk_bg, fg_rgba=(255, 255, 255, 255),
-            px=18, py=8, border_rgba=(255, 255, 255, 220),
+    bold_font_path = find_font_path(bold=True)
+    sw = STYLE_CONFIG["SUBTITLE_STROKE_WIDTH"]
+    max_w = VIDEO_W - 130
+    highlight_word = clean_text_for_soso(cut_item.get("highlight_word", ""))
+
+    # 1줄 맞춤 자동 폰트 크기 조정
+    font_main = fit_font_to_width(
+        draw,
+        [main_sub],
+        bold_font_path,
+        start_size=STYLE_CONFIG["SUBTITLE_FONT_SIZE"],
+        min_size=STYLE_CONFIG["SUBTITLE_MIN_FONT_SIZE"],
+        max_width=max_w,
+        stroke_w=sw,
+    )
+    tw, _, _, _ = measure_text(draw, main_sub, font_main, sw)
+
+    # 최소 폰트로도 너무 긴 예외 문장만 2줄 균형 분할
+    if tw > max_w:
+        lines = split_balanced_two_lines(main_sub, max_chars_single=12)
+        font_main = fit_font_to_width(
+            draw,
+            lines,
+            bold_font_path,
+            start_size=STYLE_CONFIG["SUBTITLE_FONT_SIZE"] - 4,
+            min_size=38,
+            max_width=max_w,
+            stroke_w=sw,
         )
-
-    next_y = base_y
-    if main_sub:
-        base_sub_sz = STYLE_CONFIG["SUBTITLE_FONT_SIZE"]
-        main_size = base_sub_sz if len(main_sub) <= 15 else max(38, base_sub_sz - 6)
-        font_main = ImageFont.truetype(find_font_path(bold=True), main_size)
-        main_lines = wrap_lines(main_sub, max_units=28, max_lines=2)
-        main_color = (255, 227, 105, 255) if is_highlight else (255, 255, 255, 255)
-        next_y = draw_outlined_centered_lines(
-            draw, main_lines, VIDEO_W // 2, base_y, font_main,
-            fill_rgba=main_color, stroke_w=6, line_gap=12, sparkles=is_highlight,
-        )
-
-    if sub_cap:
-        if not (sub_cap.startswith("(") and sub_cap.endswith(")")):
-            sub_cap = f"({sub_cap})"
-        font_cap = ImageFont.truetype(find_font_path(bold=False), STYLE_CONFIG["SUB_CAPTION_FONT_SIZE"])
-        cap_lines = wrap_lines(sub_cap, max_units=36, max_lines=2)
-        draw_outlined_centered_lines(
-            draw, cap_lines, VIDEO_W // 2, next_y + 4, font_cap,
-            fill_rgba=(255, 253, 244, 255), stroke_w=4, line_gap=10, sparkles=False,
+        cur_y = STYLE_CONFIG["SUBTITLE_Y"] - 28
+        for line in lines:
+            cur_y = draw_outlined_text_centered(
+                draw,
+                line,
+                VIDEO_W // 2,
+                cur_y,
+                font_main,
+                fill_rgba=(255, 255, 255, 255),
+                stroke_w=sw,
+                highlight_word=highlight_word,
+            )
+            cur_y += 12
+    else:
+        draw_outlined_text_centered(
+            draw,
+            main_sub,
+            VIDEO_W // 2,
+            STYLE_CONFIG["SUBTITLE_Y"],
+            font_main,
+            fill_rgba=(255, 255, 255, 255),
+            stroke_w=sw,
+            highlight_word=highlight_word,
         )
 
     img.save(dest_path, "PNG")
@@ -633,35 +625,34 @@ def cut_clip_no_crop(
     clip_index: int,
     concept: str,
 ) -> Optional[float]:
+    """원본 길이를 안전 마진(0.4초)으로 클램핑하여 EOF 화면 정지 버그를 방지하고,
+    켄번즈 줌/전역 색감 보정 없이 원본 화질 그대로 빠르게 컷팅합니다."""
     duration, has_audio, src_w, src_h = meta
-    start = max(0.0, min(start_sec, max(0.0, duration - 0.5)))
-    end = min(duration, end_sec) if duration > 0 else end_sec
-    clip_dur = end - start
+    eof_margin = STYLE_CONFIG["EOF_SAFETY_MARGIN_SEC"]
+
+    if duration > 0:
+        safe_end = min(end_sec, max(0.0, duration - eof_margin))
+    else:
+        safe_end = end_sec
+
+    start = max(0.0, min(start_sec, max(0.0, safe_end - 0.5)))
+    clip_dur = safe_end - start
     if clip_dur < 0.5:
+        print(f"컷 {clip_index} 건너뜀: 유효 구간 부족 (요청 {start_sec:.2f}~{end_sec:.2f}s / 원본 {duration:.2f}s)")
         return None
 
-    zoom_amt = 0.035 if concept == "A" else 0.025
-    zoom_expr = (
-        f"1+{zoom_amt:.3f}*(t/{clip_dur:.3f})"
-        if clip_index % 2 == 0
-        else f"1+{zoom_amt:.3f}*(1-t/{clip_dur:.3f})"
-    )
-    sat = "1.08" if concept == "A" else "1.05"
-
     if src_w > src_h:
+        # 가로 영상: 과도한 블러 대신 깔끔한 다크 레터박스 중앙 배치
         fc = (
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,setsar=1,fps=30,gblur=sigma=24,eq=brightness=-0.16:saturation=0.90[bg];"
-            f"[0:v]scale=w='trunc(1080*({zoom_expr})/2)*2':h=-2:eval=frame,"
-            f"setsar=1,fps=30,eq=contrast=1.03:saturation={sat}:brightness=0.01[fg];"
-            "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]"
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#0D0D0D,"
+            "setsar=1,fps=30,format=yuv420p[vout]"
         )
     else:
+        # 세로 영상: 원본 색감 유지 + 프레임당 줌 제거로 흔들림/용량 급증 방지
         fc = (
             "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-            "crop=1080:1920,setsar=1,fps=30,"
-            f"scale=w='trunc(iw*({zoom_expr})/2)*2':h='trunc(ih*({zoom_expr})/2)*2':eval=frame,"
-            f"crop=1080:1920,eq=contrast=1.03:saturation={sat}:brightness=0.01,format=yuv420p[vout]"
+            "crop=1080:1920,setsar=1,fps=30,format=yuv420p[vout]"
         )
 
     if has_audio:
@@ -669,7 +660,8 @@ def cut_clip_no_crop(
             "ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", input_path, "-t", f"{clip_dur:.3f}",
             "-filter_complex", fc,
             "-map", "[vout]", "-map", "0:a",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+            "-preset", "veryfast", "-crf", "20", "-r", "30", "-vsync", "cfr",
             "-af", "highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=11",
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
             "-movflags", "+faststart", output_path,
@@ -681,7 +673,8 @@ def cut_clip_no_crop(
             "-t", f"{clip_dur:.3f}",
             "-filter_complex", fc,
             "-map", "[vout]", "-map", "1:a:0",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+            "-preset", "veryfast", "-crf", "20", "-r", "30", "-vsync", "cfr",
             "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
             "-shortest", "-movflags", "+faststart", output_path,
         ]
@@ -703,6 +696,29 @@ def infer_category_tag(source_videos: List[str]) -> str:
             except ValueError:
                 pass
     return "오늘의 일상"
+
+
+def build_bgm_volume_expr(cut_items: List[dict], concept: str) -> str:
+    """화자(speaker)가 있는 컷 구간에서만 BGM 볼륨을 낮추는 타임라인 수식을 생성합니다.
+    (sidechaincompress의 배경 소음 펌핑 현상 제거)"""
+    vol_normal = (
+        STYLE_CONFIG["BGM_VOL_NORMAL_A"] if concept == "A" else STYLE_CONFIG["BGM_VOL_NORMAL_B"]
+    )
+    vol_speech = STYLE_CONFIG["BGM_VOL_SPEECH"]
+
+    speech_windows = []
+    for item in cut_items:
+        has_speaker = bool(clean_text_for_soso(item.get("speaker", "")))
+        if has_speaker:
+            t0 = max(0.0, float(item["t_start"]))
+            t1 = max(t0 + 0.1, float(item["t_end"]))
+            speech_windows.append((t0, t1))
+
+    if not speech_windows:
+        return f"{vol_normal:.3f}"
+
+    cond = "+".join(f"between(t,{t0:.3f},{t1:.3f})" for t0, t1 in speech_windows)
+    return f"if(gt({cond},0),{vol_speech:.3f},{vol_normal:.3f})"
 
 
 def render_final_shorts(
@@ -760,8 +776,12 @@ def render_final_shorts(
 
             v_next, a_next = f"[vxf{i}]", f"[axf{i}]"
             trans_name = trans_pool[(i - 1) % len(trans_pool)]
-            filter_parts.append(f"{v_cur}[{i}:v]xfade=transition={trans_name}:duration={t_dur:.3f}:offset={offset:.3f}{v_next}")
-            filter_parts.append(f"{a_cur}[{i}:a]acrossfade=d={t_dur:.3f}:c1=tri:c2=tri{a_next}")
+            filter_parts.append(
+                f"{v_cur}[{i}:v]xfade=transition={trans_name}:duration={t_dur:.3f}:offset={offset:.3f}{v_next}"
+            )
+            filter_parts.append(
+                f"{a_cur}[{i}:a]acrossfade=d={t_dur:.3f}:c1=tri:c2=tri{a_next}"
+            )
             v_cur, a_cur = v_next, a_next
             cum_dur = offset + d_i
             cut_items[i]["t_end"] = cum_dur
@@ -782,28 +802,28 @@ def render_final_shorts(
 
     filter_parts.append(f"{v_cur}format=yuv420p[v_out]")
 
-    base_bgm_vol = STYLE_CONFIG["BGM_VOLUME_A"] if concept == "A" else STYLE_CONFIG["BGM_VOLUME_B"]
+    # 타임라인 기반 BGM 더킹 (화자 있는 컷에서만 자연스럽게 볼륨 다운)
+    bgm_vol_expr = build_bgm_volume_expr(cut_items, concept)
     fade_out_st = max(0.0, total_dur - 2.0)
-    filter_parts.append(f"{a_cur}asplit=2[a_voice][a_sc]")
     filter_parts.append(
         f"[{bgm_input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
         f"atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
-        f"afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_st:.3f}:d=2.0,volume={base_bgm_vol}[a_bgm_raw]"
+        f"volume='{bgm_vol_expr}':eval=frame,"
+        f"afade=t=in:st=0:d=0.8,afade=t=out:st={fade_out_st:.3f}:d=2.0[a_bgm_ducked]"
     )
     filter_parts.append(
-        "[a_bgm_raw][a_sc]sidechaincompress=threshold=0.02:ratio=6:attack=80:release=400[a_bgm_ducked]"
-    )
-    filter_parts.append(
-        "[a_voice][a_bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_out]"
+        f"{a_cur}[a_bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_out]"
     )
 
     cmd = [
         "ffmpeg", "-y", *inputs,
         "-filter_complex", ";".join(filter_parts),
         "-map", "[v_out]", "-map", "[a_out]", "-t", f"{total_dur:.3f}",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+        "-preset", "fast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-r", "30", "-vsync", "cfr",
         "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-        "-movflags", "+faststart", final_path,
+        "-movflags", "+faststart", "-brand", "mp42", final_path,
     ]
     run_ffmpeg(cmd)
 
@@ -842,17 +862,10 @@ def main():
         raise RuntimeError(f"[기획안 {plan_id} - {concept}]에 편집할 컷 목록이 비어 있습니다.")
 
     top_title = concept_data.get("top_title") or concept_data.get("recommended_title") or theme_title
-    fallback_sticker = clean_text_for_soso(
-        concept_data.get("hook_3sec") if concept == "A" else (concept_data.get("subtitle_tone") or "")
-    )
-    if len(fallback_sticker) > 10:
-        fallback_sticker = fallback_sticker[:9]
-
     bgm_style = resolve_bgm_style(concept_data, theme_title, concept)
 
     downloaded, video_meta, cut_items, temp_files = {}, {}, [], []
     try:
-        total_cuts = len(cuts)
         for idx, c in enumerate(cuts):
             src_name = c.get("source_video", "").strip()
             if not src_name:
@@ -877,25 +890,12 @@ def main():
             if actual_dur:
                 temp_files.append(cut_out)
                 sub = c.get("subtitle") or c.get("editorial_caption") or ""
-                has_highlight = c.get("highlight")
-                if has_highlight is None:
-                    has_highlight = idx in (0, total_cuts - 1)
-                sub_cap = c.get("sub_caption", "")
-                if not sub_cap and idx == total_cuts - 1:
-                    sub_cap = "댓글로 응원 남겨 주세요 ♥"
-                sticker = c.get("sticker", "")
-                if not sticker and idx == 0 and fallback_sticker:
-                    sticker = f"{fallback_sticker} ★"
-
                 cut_items.append({
                     "path": cut_out,
                     "duration": actual_dur,
                     "speaker": c.get("speaker", ""),
                     "subtitle": sub,
-                    "sub_caption": sub_cap,
-                    "highlight": bool(has_highlight),
-                    "sticker": sticker,
-                    "sticker_color": c.get("sticker_color", ""),
+                    "highlight_word": c.get("highlight_word", ""),
                 })
 
         if not cut_items:
@@ -911,7 +911,7 @@ def main():
 
         render_final_shorts(cut_items, top_title, category_tag, bgm_path, concept, final_path, temp_files)
         uploaded_id = upload_video_via_webhook(root_folder_id, final_path, output_filename)
-        print(f"소소일기 스타일 쇼츠 저장 완료: {output_filename} (ID: {uploaded_id})")
+        print(f"소소일기 심플 스타일 쇼츠 저장 완료: {output_filename} (ID: {uploaded_id})")
     finally:
         for p in temp_files:
             if os.path.exists(p):
